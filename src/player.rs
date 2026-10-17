@@ -1,6 +1,7 @@
 mod embedded;
 mod external;
 mod mpv;
+mod observation;
 
 use crate::config::{PlayerBackend, Settings};
 use eframe::egui;

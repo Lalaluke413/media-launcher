@@ -15,6 +15,22 @@ pub struct Event {
     pub data: *mut c_void,
 }
 #[repr(C)]
+pub struct StartFile {
+    pub entry: i64,
+}
+#[repr(C)]
+pub struct ClientMessage {
+    pub count: c_int,
+    pub args: *const *const c_char,
+}
+#[repr(C)]
+pub struct LogMessage {
+    pub prefix: *const c_char,
+    pub level: *const c_char,
+    pub text: *const c_char,
+    pub log_level: c_int,
+}
+#[repr(C)]
 pub struct EndFile {
     pub reason: c_int,
     pub error: c_int,
@@ -63,6 +79,8 @@ pub type Callback = Option<unsafe extern "C" fn(*mut c_void)>;
 
 pub struct Api {
     _library: Library,
+    pub client_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    pub request_logs: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     pub create: unsafe extern "C" fn() -> *mut c_void,
     pub destroy: unsafe extern "C" fn(*mut c_void),
     pub initialize: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -134,6 +152,8 @@ impl Api {
                 };
             }
             Ok(Self {
+                client_name: symbol!("mpv_client_name"),
+                request_logs: symbol!("mpv_request_log_messages"),
                 create: symbol!("mpv_create"),
                 destroy: symbol!("mpv_terminate_destroy"),
                 initialize: symbol!("mpv_initialize"),

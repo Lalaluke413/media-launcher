@@ -1,6 +1,7 @@
 use super::{
     PlaybackStatus,
     mpv::{self, Api, Param},
+    observation::{Kind, LuaMessage, MESSAGE, Timeline, diagnostic},
 };
 use crate::config::Settings;
 use eframe::{
@@ -8,6 +9,7 @@ use eframe::{
     glow::{self, HasContext},
 };
 use std::{
+    cell::{Cell, RefCell},
     collections::HashMap,
     ffi::{CStr, CString, OsStr, c_char, c_void},
     io::Write,
@@ -24,6 +26,10 @@ pub struct Embedded {
     notify: Box<egui::Context>,
     lookup: Box<Lookup>,
     _extractor: tempfile::TempPath,
+    observer_script: Option<tempfile::TempPath>,
+    timeline: Timeline,
+    requests: RefCell<HashMap<u64, (Option<u64>, u64)>>,
+    request_id: Cell<u64>,
     log: PathBuf,
     pub status: PlaybackStatus,
     pub active: bool,
@@ -50,7 +56,7 @@ impl Embedded {
             .write_all(settings.extractor_config()?.as_bytes())
             .map_err(|e| e.to_string())?;
         let (log, file) = super::log_file()?;
-        drop(file);
+
         // SAFETY: The loaded API has checked signatures and retains its library.
         let core = unsafe { (api.create)() };
         if core.is_null() {
@@ -67,6 +73,10 @@ impl Embedded {
                 functions: HashMap::new(),
             }),
             _extractor: extractor.into_temp_path(),
+            observer_script: None,
+            timeline: Timeline::with_sink(file),
+            requests: RefCell::new(HashMap::new()),
+            request_id: Cell::new(100),
             log,
             status: PlaybackStatus::default(),
             active: false,
@@ -112,8 +122,7 @@ impl Embedded {
             "ytdl-raw-options-append",
             &format!("config-locations={extractor}"),
         )?;
-        let log = native_string(player.log.as_os_str())?;
-        player.option_cstr(c"log-file", &log)?;
+
         // These belong to the application, even if mpv.conf specifies a VO/window.
         for (name, value) in [
             ("vo", "libmpv"),
@@ -127,6 +136,18 @@ impl Embedded {
         ] {
             player.option(name, value)?;
         }
+        let logs = unsafe { (player.api.request_logs)(core, c"warn".as_ptr()) };
+        if logs < 0 {
+            player.timeline.record(
+                None,
+                Kind::Instrumentation(format!("warning log subscription failed: {logs}")),
+            );
+        }
+        if let Err(error) = player.initialize_observer() {
+            player.timeline.record(None, Kind::Instrumentation(error));
+        }
+        // Register properties after readiness so its event drain cannot consume
+        // initial playback/resume settings needed by the normal polling loop.
         for (name, format) in [
             (c"pause", 3),
             (c"volume", 5),
@@ -139,6 +160,22 @@ impl Embedded {
                 unsafe { (player.api.observe)(core, 0, name.as_ptr(), format) },
                 "Observing playback",
             )?;
+        }
+        for (name, format) in [
+            (c"paused-for-cache", 3),
+            (c"cache-buffering-state", 4),
+            (c"seeking", 3),
+        ] {
+            let result = unsafe { (player.api.observe)(core, 0, name.as_ptr(), format) };
+            if result < 0 {
+                player.timeline.record(
+                    None,
+                    Kind::Instrumentation(format!(
+                        "optional observer unavailable: {} ({result})",
+                        name.to_string_lossy()
+                    )),
+                );
+            }
         }
         let context = std::ptr::from_mut(player.notify.as_mut()).cast();
         unsafe { (player.api.wakeup)(core, Some(wake), context) };
@@ -186,6 +223,126 @@ impl Embedded {
         unsafe { (player.api.render_callback)(player.render, Some(wake), context) };
         eprintln!("Embedded mpv log: {}", player.log.display());
         Ok(player)
+    }
+    fn initialize_observer(&mut self) -> Result<(), String> {
+        self.initialize_observer_source(
+            include_str!("scripts/media_launcher_observer.lua"),
+            std::time::Duration::from_secs(2),
+        )
+    }
+    fn initialize_observer_source(
+        &mut self,
+        source: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        // load-script returns before Lua initialization. Wait for its final ready
+        // message before exposing this player to launch(). No file is queued yet.
+        let name = unsafe { (self.api.client_name)(self.core) };
+        if name.is_null() {
+            return Err("observer: client name unavailable".into());
+        }
+        let name = unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .map_err(|_| "observer: invalid client name")?;
+        if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err("observer: unsupported client name".into());
+        }
+        let mut script = tempfile::Builder::new()
+            .prefix("media-launcher-observer-")
+            .suffix(".lua")
+            .tempfile()
+            .map_err(|e| e.to_string())?;
+        write!(script, "local target = '{name}'\n{}", source).map_err(|e| e.to_string())?;
+        let path = script.into_temp_path();
+        self.init_command(&[
+            "load-script",
+            path.to_str()
+                .ok_or("observer: non-Unicode temporary path")?,
+        ])?;
+        self.observer_script = Some(path);
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let event = unsafe { &*(self.api.wait_event)(self.core, 0.05) };
+            if self.observe_event(event) {
+                self.timeline
+                    .record(None, Kind::Instrumentation("observer ready".into()));
+                return Ok(());
+            }
+        }
+        Err("observer readiness timed out; extraction observations unavailable".into())
+    }
+    fn observe_event(&mut self, event: &mpv::Event) -> bool {
+        // SAFETY: called before the next wait_event; all payloads are copied here.
+        unsafe {
+            match event.id {
+                1 => self.timeline.record(self.timeline.current, Kind::Shutdown),
+                2 if !event.data.is_null() => {
+                    let log = &*event.data.cast::<mpv::LogMessage>();
+                    if !log.prefix.is_null() && !log.level.is_null() && !log.text.is_null() {
+                        self.timeline.record(
+                            None, // mpv logs carry no file/request ID; timing is context only.
+                            Kind::Log {
+                                prefix: diagnostic(&CStr::from_ptr(log.prefix).to_string_lossy()),
+                                severity: diagnostic(&CStr::from_ptr(log.level).to_string_lossy()),
+                                text: diagnostic(&CStr::from_ptr(log.text).to_string_lossy()),
+                            },
+                        );
+                    }
+                }
+                6 if !event.data.is_null() => self
+                    .timeline
+                    .start((*event.data.cast::<mpv::StartFile>()).entry),
+                7 if !event.data.is_null() => {
+                    let end = &*event.data.cast::<mpv::EndFile>();
+                    self.timeline.record(
+                        self.timeline.for_entry(end.entry),
+                        Kind::End {
+                            reason: end.reason.into(),
+                            error: end.error,
+                            entry: end.entry,
+                        },
+                    );
+                    if self.timeline.file == Some(end.entry) {
+                        self.timeline.file = None;
+                    }
+                }
+                8 => self
+                    .timeline
+                    .record(self.timeline.current, Kind::FileLoaded),
+                20 => self.timeline.record(self.timeline.current, Kind::Seek),
+                21 => self
+                    .timeline
+                    .record(self.timeline.current, Kind::PlaybackRestart),
+                24 => self.timeline.record(
+                    None,
+                    Kind::Instrumentation("mpv event queue overflow; observations lost".into()),
+                ),
+                16 if !event.data.is_null() => {
+                    let message = &*event.data.cast::<mpv::ClientMessage>();
+                    if message.count == 2 && !message.args.is_null() {
+                        let args = std::slice::from_raw_parts(message.args, 2);
+                        if !args[0].is_null()
+                            && !args[1].is_null()
+                            && CStr::from_ptr(args[0]).to_bytes() == MESSAGE
+                        {
+                            if let Some(m) = LuaMessage::parse(CStr::from_ptr(args[1]).to_bytes()) {
+                                if m.kind == "ready" {
+                                    return true;
+                                }
+                                self.timeline.lua(m);
+                            } else {
+                                self.timeline.record(
+                                    None,
+                                    Kind::Instrumentation("invalid observer message".into()),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
     fn apply_option(&self, name: &str, value: &str) -> Result<(), String> {
         for suffix in ["append", "add", "pre", "del", "clr", "toggle", "set"] {
@@ -258,10 +415,19 @@ impl Embedded {
             .chain(std::iter::once(std::ptr::null()))
             .collect();
         // mpv_command_async copies the strings before returning and is render-thread safe.
-        self.api.check(
-            unsafe { (self.api.command)(self.core, id, pointers.as_ptr()) },
-            "mpv command",
-        )
+        let request = self.request_id.get() + 1;
+        self.request_id.set(request);
+        let result = unsafe { (self.api.command)(self.core, request, pointers.as_ptr()) };
+        if result >= 0 {
+            let mut requests = self.requests.borrow_mut();
+            if requests.len() >= 256
+                && let Some(oldest) = requests.keys().min().copied()
+            {
+                requests.remove(&oldest);
+            }
+            requests.insert(request, (self.timeline.current, id));
+        }
+        self.api.check(result, "mpv command")
     }
     pub fn launch(&mut self, media: &OsStr) -> Result<(), String> {
         self.assert_owner();
@@ -269,6 +435,7 @@ impl Embedded {
             return Err("Playback is already active".into());
         }
         self.poll(); // Drain any old idle notifications before accepting a new file.
+        self.timeline.submit();
         self.command(&["set", "pause", "no"])?;
         self.command_native(
             vec![c"loadfile".into(), native_string(media)?, c"replace".into()],
@@ -304,12 +471,31 @@ impl Embedded {
         unsafe {
             loop {
                 let event = &*(self.api.wait_event)(self.core, 0.0);
+                if self.observe_event(event) {
+                    self.timeline
+                        .record(None, Kind::Instrumentation("observer ready (late)".into()));
+                }
+                let request = if event.id == 5 {
+                    self.requests.borrow_mut().remove(&event.userdata)
+                } else {
+                    None
+                };
+                if event.id == 5 && event.error < 0 {
+                    self.timeline.record(
+                        request.and_then(|r| r.0),
+                        Kind::CommandFailed {
+                            request: event.userdata,
+                            error: event.error,
+                        },
+                    );
+                }
+                let command_kind = request.map(|r| r.1).unwrap_or(event.userdata);
                 match event.id {
                     0 => break,
                     1 if self.active => {
                         finished = Some(Err("libmpv shut down".into()));
                     }
-                    5 if event.error < 0 && event.userdata != 3 && self.active => {
+                    5 if event.error < 0 && command_kind != 3 && self.active => {
                         finished = Some(self.api.check(event.error, "Playback command"));
                     }
                     7 if self.active && !event.data.is_null() => {
@@ -330,6 +516,23 @@ impl Embedded {
                             continue;
                         }
                         let name = CStr::from_ptr(property.name);
+                        if !property.data.is_null() {
+                            match (name.to_bytes(), property.format) {
+                                (b"paused-for-cache", 3) => self.timeline.property(
+                                    "paused-for-cache",
+                                    *property.data.cast::<i32>() as i64,
+                                ),
+                                (b"seeking", 3) => self
+                                    .timeline
+                                    .property("seeking", *property.data.cast::<i32>() as i64),
+                                // Deciles are buffering occupancy, never download progress.
+                                (b"cache-buffering-state", 4) => self.timeline.property(
+                                    "cache-buffering-decile",
+                                    (*property.data.cast::<i64>()).clamp(0, 100) / 10,
+                                ),
+                                _ => {}
+                            }
+                        }
                         match (name.to_bytes(), property.format) {
                             (b"options/save-position-on-quit", 3) if !property.data.is_null() => {
                                 self.save_on_stop = *property.data.cast::<i32>() != 0;
@@ -353,6 +556,7 @@ impl Embedded {
                             (b"duration", _) => self.status.duration = None,
                             _ => {}
                         }
+                        self.timeline.position = self.status.position;
                     }
                     _ => {}
                 }
@@ -370,6 +574,10 @@ impl Embedded {
             }
             result.map_err(|e| format!("{e}. Log: {}", self.log.display()))
         })
+    }
+    #[allow(dead_code)]
+    pub(super) fn drain_observations(&mut self) -> Vec<super::observation::Observation> {
+        self.timeline.drain().collect()
     }
     pub fn render(&mut self, info: egui::PaintCallbackInfo, painter: &eframe::egui_glow::Painter) {
         self.assert_owner();
@@ -519,3 +727,7 @@ fn startup_option(name: &str) -> bool {
             | "input-app-events"
     )
 }
+
+#[cfg(all(test, unix))]
+#[path = "embedded_instrumentation_tests.rs"]
+mod instrumentation_tests;
