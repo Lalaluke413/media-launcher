@@ -1,5 +1,8 @@
 # First-pass embedded mpv instrumentation
 
+The subsequent [pipeline failure interpreter](playback-diagnostics.md) builds on this
+layer and supersedes the original Lua sanitization and completion-reporting details.
+
 This change collects evidence without changing extraction arguments, stream selection,
 playback completion/error semantics, resume handling, UI, phone routes, or recovery.
 Rust still delegates extraction and streaming entirely to mpv. No retries are added.
@@ -82,13 +85,13 @@ Properties are deduplicated per file and do not record every time-pos update.
 
 The existing embedded diagnostic file path now contains a bounded sanitized timeline
 snapshot instead of application-enabled raw mpv log-file output. The same events go to
-stderr. Individual free-text fields are capped at 1024 UTF-8 bytes in Rust; the Lua
-excerpt is capped at 1024 bytes, metadata fields have smaller caps, and transport
-payloads above 8192 bytes are rejected. Lua parses stdout only up to 4 MiB for optional
-metadata; it never sends or stores the extraction JSON in the timeline. Whole diagnostic
-lines containing URL schemes or cookie/authentication/header/token/signature markers
-are suppressed. This deliberately sacrifices some detail, such as a 403 message on
-the same line as a signed URL. No input media URL is included in submission records.
+stderr. Individual free-text fields are capped at 1024 UTF-8 bytes in Rust; Lua bounds
+transport (stderr up to 4096 bytes, smaller metadata fields), and payloads above
+8192 bytes are rejected. The shared Rust sanitizer runs before interpretation,
+logging and storage; it removes paths, queries and credentials while retaining
+safe surrounding HTTP/error prose. Lua parses stdout only up to 4 MiB for optional
+metadata; it never sends or stores the extraction JSON in the timeline. No input
+media URL is included in submission records.
 User-configured mpv logging and third-party direct stderr output remain outside this
 sanitized timeline; free-text redaction is conservative filtering, not a guarantee
 against arbitrary secrets in arbitrary text.

@@ -470,6 +470,11 @@ impl eframe::App for App {
                 self.menu_selected = 0;
             }
             if let Err(error) = result {
+                let error = self
+                    .player
+                    .take_failure()
+                    .map(|failure| failure.to_string())
+                    .unwrap_or(error);
                 eprintln!("{error}");
                 self.browser.error = Some(error);
             }

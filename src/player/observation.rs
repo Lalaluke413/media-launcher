@@ -45,49 +45,25 @@ impl LuaMessage {
         {
             return None;
         }
+        m.sanitize();
+        Some(m)
+    }
+    fn sanitize(&mut self) {
         for s in [
-            &mut m.error,
-            &mut m.stderr,
-            &mut m.extractor,
-            &mut m.title,
-            &mut m.formats,
+            &mut self.error,
+            &mut self.stderr,
+            &mut self.extractor,
+            &mut self.title,
+            &mut self.formats,
         ]
         .into_iter()
         .flatten()
         {
             *s = diagnostic(s);
         }
-        Some(m)
     }
 }
-/// Conservative line suppression, also applied to metadata from untrusted media.
-pub fn diagnostic(text: &str) -> String {
-    let mut output = String::new();
-    for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        let sensitive = [
-            "://",
-            "cookie",
-            "authorization",
-            "header",
-            "token",
-            "signature",
-        ]
-        .iter()
-        .any(|s| lower.contains(s));
-        let line = if sensitive { "[redacted]" } else { line };
-        for c in line.chars() {
-            if output.len() + c.len_utf8() > 1024 {
-                return output;
-            }
-            output.push(if c.is_control() { ' ' } else { c });
-        }
-        if output.len() < 1024 {
-            output.push(' ');
-        }
-    }
-    output.trim_end().to_owned()
-}
+pub(super) use super::sanitize::diagnostic;
 #[derive(Debug, PartialEq, Eq)]
 pub enum EndReason {
     Eof,
@@ -124,7 +100,9 @@ pub enum Kind {
         entry: i64,
     },
     Extraction(LuaMessage),
-    ExtractionUnobserved,
+    ExtractionUnobserved {
+        entry: i64,
+    },
     Property {
         name: &'static str,
         value: i64,
@@ -159,6 +137,7 @@ pub struct Timeline {
     properties: HashMap<&'static str, i64>,
     observations: VecDeque<Observation>,
     pub sink: Option<std::fs::File>,
+    pub diagnostics: super::diagnostics::Interpreter,
 }
 impl Timeline {
     pub fn with_sink(file: std::fs::File) -> Self {
@@ -201,7 +180,7 @@ impl Timeline {
             let event = if m.kind == "extraction" {
                 Kind::Extraction(m)
             } else {
-                Kind::ExtractionUnobserved
+                Kind::ExtractionUnobserved { entry }
             };
             self.record(Some(id), event);
         }
@@ -211,13 +190,30 @@ impl Timeline {
             self.record(self.current, Kind::Property { name, value });
         }
     }
-    pub fn record(&mut self, attempt_id: Option<u64>, event: Kind) {
+    pub fn record(&mut self, attempt_id: Option<u64>, mut event: Kind) {
+        // Sanitize at the shared storage boundary as well as Lua validation, so
+        // future producers cannot accidentally log raw diagnostics first.
+        match &mut event {
+            Kind::Extraction(m) => m.sanitize(),
+            Kind::Log {
+                prefix,
+                severity,
+                text,
+            } => {
+                *prefix = diagnostic(prefix);
+                *severity = diagnostic(severity);
+                *text = diagnostic(text);
+            }
+            Kind::Instrumentation(text) => *text = diagnostic(text),
+            _ => {}
+        }
         let observation = Observation {
             attempt_id,
             timestamp: Instant::now(),
             position: self.position,
             event,
         };
+        self.diagnostics.observe(&observation);
         eprintln!(
             "[attempt {:?} pos={:?}] {:?}",
             observation.attempt_id, observation.position, observation.event
@@ -272,7 +268,7 @@ mod tests {
         assert!(LuaMessage::parse(&vec![b' '; 8193]).is_none());
         assert_eq!(
             diagnostic("HTTP 403\nhttps://host/?secret=abc\nCookie: private"),
-            "HTTP 403 [redacted] [redacted]"
+            "HTTP 403\n[redacted]\n[redacted]"
         );
         assert!(diagnostic(&"é".repeat(2000)).len() <= 1024);
     }
@@ -315,5 +311,20 @@ mod tests {
             );
         }
         assert_eq!(t.drain().count(), CAPACITY);
+    }
+}
+
+#[cfg(test)]
+mod sanitization_tests {
+    use super::*;
+    #[test]
+    fn storage_boundary_sanitizes_before_snapshot_and_interpretation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut t = Timeline::with_sink(file.reopen().unwrap());
+        t.record(None, Kind::Log { prefix:"ffmpeg".into(), severity:"error".into(), text:"Could not open https://media.invalid/shows/private?token=SECRET: HTTP 403 Forbidden".into() });
+        let snapshot = std::fs::read_to_string(file.path()).unwrap();
+        assert!(snapshot.contains("HTTP 403 Forbidden"));
+        assert!(!snapshot.contains("SECRET") && !snapshot.contains("shows/private"));
+        assert!(!format!("{:?}", t.drain().next().unwrap()).contains("SECRET"));
     }
 }

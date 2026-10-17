@@ -1,7 +1,9 @@
+pub mod diagnostics;
 mod embedded;
 mod external;
 mod mpv;
 mod observation;
+mod sanitize;
 
 use crate::config::{PlayerBackend, Settings};
 use eframe::egui;
@@ -77,6 +79,14 @@ impl Player {
             Backend::Embedded(player) => player.lock().unwrap().poll(),
             Backend::External(player) => player.poll(),
             Backend::Unavailable(_) => None,
+        }
+    }
+    /// Typed evidence for the most recently reported embedded poll error.
+    /// External playback retains its existing string errors.
+    pub fn take_failure(&mut self) -> Option<diagnostics::PlaybackFailure> {
+        match &mut self.backend {
+            Backend::Embedded(player) => player.lock().unwrap().take_failure(),
+            _ => None,
         }
     }
     pub fn command(&self, args: &[&str]) -> Result<(), String> {

@@ -7,26 +7,15 @@ local function send(record)
     record.entry = entry
     mp.commandv('script-message-to', target, 'media-launcher/observer-v1', utils.format_json(record))
 end
--- Drop whole sensitive lines; never transmit raw stdout or arbitrary headers.
-local function safe(value, limit)
+-- Bound transport only. Rust is the shared sanitization boundary before any
+-- observation is stored, logged, interpreted, or displayed. Preserve newlines
+-- and error tails here; dropping URL-bearing lines would lose HTTP evidence.
+local function bounded(value, limit)
     if type(value) ~= 'string' then return nil end
-    local lines = {}
-    for line in value:sub(1, 8192):gmatch('[^\r\n]+') do
-        local lower = line:lower()
-        if lower:find('://', 1, true) or lower:find('cookie', 1, true)
-            or lower:find('authorization', 1, true) or lower:find('header', 1, true)
-            or lower:find('token', 1, true) or lower:find('signature', 1, true) then
-            lines[#lines + 1] = '[redacted]'
-        else
-            lines[#lines + 1] = line:gsub('%c', ' ')
-        end
-    end
-    local text = table.concat(lines, ' ')
-    local last = math.min(#text, limit)
-    -- Do not cut a UTF-8 sequence at the output boundary.
-    while last > 0 and text:byte(last + 1) and text:byte(last + 1) >= 128
-        and text:byte(last + 1) < 192 do last = last - 1 end
-    return text:sub(1, last)
+    local last = math.min(#value, limit)
+    while last > 0 and value:byte(last + 1) and value:byte(last + 1) >= 128
+        and value:byte(last + 1) < 192 do last = last - 1 end
+    return value:sub(1, last)
 end
 mp.add_hook('on_load', 5, function()
     local pos = mp.get_property_number('playlist-playing-pos', -1)
@@ -45,21 +34,21 @@ local function capture(hook)
     local record = {kind = 'extraction', hook = hook}
     if type(result.status) == 'number' then record.status = result.status end
     if type(result.killed_by_us) == 'boolean' then record.killed = result.killed_by_us end
-    record.error = safe(result.error_string, 256)
-    record.stderr = safe(result.stderr, 1024)
+    record.error = bounded(result.error_string, 256)
+    record.stderr = bounded(result.stderr, 4096)
     local json = type(result.stdout) == 'string' and #result.stdout <= 4 * 1024 * 1024
         and utils.parse_json(result.stdout) or nil
     if type(json) == 'table' then
-        record.extractor = safe(json.extractor, 128)
-        record.title = safe(json.title, 256)
-        record.formats = safe(json.format_id, 128)
+        record.extractor = bounded(json.extractor, 128)
+        record.title = bounded(json.title, 256)
+        record.formats = bounded(json.format_id, 128)
         if not record.formats then
             local selected = json.requested_formats or json.requested_downloads
             if type(selected) == 'table' then
                 local ids = {}
                 for i = 1, math.min(#selected, 16) do
                     if type(selected[i]) == 'table' then
-                        local id = safe(selected[i].format_id, 64)
+                        local id = bounded(selected[i].format_id, 64)
                         if id then ids[#ids + 1] = id end
                     end
                 end

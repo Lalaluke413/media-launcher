@@ -42,7 +42,8 @@ hooks.on_load30()
 hooks.on_load_fail30()
 assert(#messages == 2 and messages[2].entry == 1)
 assert(messages[2].formats == '399+251' and messages[2].status == 0)
-assert(messages[2].stderr == 'HTTP 403 [redacted] [redacted]')
+-- Transport preserves diagnostic text; Rust sanitizes before storage/logging.
+assert(messages[2].stderr == result.stderr)
 assert(messages[2].stdout == nil and messages[2].url == nil)
 finish()
 assert(#messages == 2)
@@ -55,7 +56,7 @@ hooks.on_load30() -- native open failed; yt-dlp runs only on the fallback path
 result = {status=1, error_string='init', stdout='invalid', stderr=string.rep('x', 9000)}
 hooks.on_load_fail30()
 assert(#messages == 4 and messages[4].hook == 'on_load_fail' and messages[4].status == 1)
-assert(#messages[4].stderr == 1024 and messages[4].extractor == nil)
+assert(#messages[4].stderr == 4096 and messages[4].extractor == nil)
 finish()
 begin()
 result = {} -- malformed result is not evidence of extraction

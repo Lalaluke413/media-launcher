@@ -1,5 +1,6 @@
 use super::{
     PlaybackStatus,
+    diagnostics::PlaybackFailure,
     mpv::{self, Api, Param},
     observation::{Kind, LuaMessage, MESSAGE, Timeline, diagnostic},
 };
@@ -10,13 +11,23 @@ use eframe::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::{CStr, CString, OsStr, c_char, c_void},
     io::Write,
     path::PathBuf,
     sync::Arc,
     thread::ThreadId,
+    time::{Duration, Instant},
 };
+
+// Completion controls are applied immediately. Only reporting waits briefly for
+// the companion's independently queued extraction evidence; no UI-thread sleep.
+struct PendingFailure {
+    attempt_id: Option<u64>,
+    fallback: String,
+    deadline: Instant,
+}
+const EVIDENCE_GRACE: Duration = Duration::from_millis(100);
 
 pub struct Embedded {
     api: Arc<Api>,
@@ -28,6 +39,9 @@ pub struct Embedded {
     _extractor: tempfile::TempPath,
     observer_script: Option<tempfile::TempPath>,
     timeline: Timeline,
+    observer_ready: bool,
+    pending_failures: VecDeque<PendingFailure>,
+    failure: Option<PlaybackFailure>,
     requests: RefCell<HashMap<u64, (Option<u64>, u64)>>,
     request_id: Cell<u64>,
     log: PathBuf,
@@ -75,6 +89,9 @@ impl Embedded {
             _extractor: extractor.into_temp_path(),
             observer_script: None,
             timeline: Timeline::with_sink(file),
+            observer_ready: false,
+            pending_failures: VecDeque::new(),
+            failure: None,
             requests: RefCell::new(HashMap::new()),
             request_id: Cell::new(100),
             log,
@@ -264,6 +281,7 @@ impl Embedded {
         while std::time::Instant::now() < deadline {
             let event = unsafe { &*(self.api.wait_event)(self.core, 0.05) };
             if self.observe_event(event) {
+                self.observer_ready = true;
                 self.timeline
                     .record(None, Kind::Instrumentation("observer ready".into()));
                 return Ok(());
@@ -434,7 +452,9 @@ impl Embedded {
         if self.active {
             return Err("Playback is already active".into());
         }
-        self.poll(); // Drain any old idle notifications before accepting a new file.
+        // Drain old native events before changing the attempt ID, without
+        // consuming a deferred error report that application logic still needs.
+        self.poll_inner(false);
         self.timeline.submit();
         self.command(&["set", "pause", "no"])?;
         self.command_native(
@@ -451,6 +471,9 @@ impl Embedded {
         Ok(())
     }
     pub fn poll(&mut self) -> Option<Result<(), String>> {
+        self.poll_inner(true)
+    }
+    fn poll_inner(&mut self, report_failure: bool) -> Option<Result<(), String>> {
         self.assert_owner();
         if self.core.is_null() {
             return None;
@@ -463,15 +486,26 @@ impl Embedded {
                 muted: self.status.muted,
                 ..Default::default()
             };
-            return Some(Err(format!("{error}. Log: {}", self.log.display())));
+            self.failure = Some(PlaybackFailure::unknown(
+                self.timeline.current,
+                &error,
+                self.log.clone(),
+            ));
+            return Some(Err(format!(
+                "{}. Log: {}",
+                diagnostic(&error),
+                self.log.display()
+            )));
         }
         let mut finished = None;
+        let mut finished_attempt = self.timeline.current;
         // SAFETY: timeout 0 is render-thread safe. Consume each payload before the
         // next wait_event invalidates it. Only this thread drains this handle.
         unsafe {
             loop {
                 let event = &*(self.api.wait_event)(self.core, 0.0);
                 if self.observe_event(event) {
+                    self.observer_ready = true;
                     self.timeline
                         .record(None, Kind::Instrumentation("observer ready (late)".into()));
                 }
@@ -495,17 +529,24 @@ impl Embedded {
                     1 if self.active => {
                         finished = Some(Err("libmpv shut down".into()));
                     }
-                    5 if event.error < 0 && command_kind != 3 && self.active => {
+                    5 if event.error < 0
+                        && command_kind != 3
+                        && self.active
+                        && request.is_some_and(|r| r.0 == self.timeline.current) =>
+                    {
                         finished = Some(self.api.check(event.error, "Playback command"));
                     }
                     7 if self.active && !event.data.is_null() => {
                         let end = &*event.data.cast::<mpv::EndFile>();
                         // Redirects (e.g. playlist expansion) are not playback completion.
-                        if end.reason != 5 {
-                            finished = Some(if end.error < 0 {
-                                self.api.check(end.error, "Playback failed")
-                            } else {
-                                Ok(())
+                        if end.reason != 5
+                            && self.timeline.for_entry(end.entry) == self.timeline.current
+                        {
+                            finished_attempt = self.timeline.for_entry(end.entry);
+                            finished = Some(match (end.reason, end.error) {
+                                (4, code) if code < 0 => self.api.check(code, "Playback failed"),
+                                (4, _) => Err("mpv reported a playback error".into()),
+                                _ => Ok(()),
                             });
                         }
                     }
@@ -562,18 +603,71 @@ impl Embedded {
                 }
             }
         }
-        finished.map(|result| {
+        if let Some(result) = finished {
             self.active = false;
             self.status = PlaybackStatus {
                 volume: self.status.volume,
                 muted: self.status.muted,
                 ..Default::default()
             };
-            if result.is_err() {
-                let _ = self.command(&["stop"]);
+            match result {
+                Ok(()) => return Some(Ok(())),
+                Err(error) => {
+                    let _ = self.command(&["stop"]);
+                    let waiting = self.observer_ready
+                        && finished_attempt
+                            .is_some_and(|id| self.timeline.diagnostics.awaiting_extraction(id));
+                    self.pending_failures.push_back(PendingFailure {
+                        attempt_id: finished_attempt,
+                        fallback: diagnostic(&error),
+                        deadline: Instant::now()
+                            + if waiting {
+                                EVIDENCE_GRACE
+                            } else {
+                                Duration::ZERO
+                            },
+                    });
+                }
             }
-            result.map_err(|e| format!("{e}. Log: {}", self.log.display()))
-        })
+        }
+        if report_failure {
+            self.report_pending_failure()
+        } else {
+            None
+        }
+    }
+    fn report_pending_failure(&mut self) -> Option<Result<(), String>> {
+        let pending = self.pending_failures.front()?;
+        let waiting = pending
+            .attempt_id
+            .is_some_and(|id| self.timeline.diagnostics.awaiting_extraction(id));
+        if waiting && Instant::now() < pending.deadline && self.pending_failures.len() < 8 {
+            self.notify
+                .request_repaint_after(pending.deadline.saturating_duration_since(Instant::now()));
+            return None;
+        }
+        let pending = self.pending_failures.pop_front().unwrap();
+        let failure = pending
+            .attempt_id
+            .and_then(|id| {
+                self.timeline
+                    .diagnostics
+                    .failure(id, &pending.fallback, self.log.clone())
+            })
+            .unwrap_or_else(|| {
+                PlaybackFailure::unknown(pending.attempt_id, &pending.fallback, self.log.clone())
+            });
+        // Preserve poll's string error contract. Typed evidence is available to
+        // application logic separately, and formatting remains outside classification.
+        let fallback = format!("{}. Log: {}", pending.fallback, self.log.display());
+        self.failure = Some(failure);
+        if !self.pending_failures.is_empty() {
+            self.notify.request_repaint();
+        }
+        Some(Err(fallback))
+    }
+    pub fn take_failure(&mut self) -> Option<PlaybackFailure> {
+        self.failure.take()
     }
     #[allow(dead_code)]
     pub(super) fn drain_observations(&mut self) -> Vec<super::observation::Observation> {
