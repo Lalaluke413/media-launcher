@@ -453,6 +453,7 @@ impl eframe::App for App {
         while let Some(request) = self.web.try_recv() {
             let result = match request.command {
                 web::Command::Play(url) => self.play_url(&url, ctx),
+                web::Command::Subtitle(selection) => self.player.select_subtitle(selection),
                 web::Command::Action(action) => {
                     if self.player.active() && self.player.is_embedded() {
                         self.action(action, ctx);
@@ -466,6 +467,10 @@ impl eframe::App for App {
         }
 
         if let Some(result) = self.player.poll() {
+            if self.panel == Some(menu::Panel::Subtitles) {
+                self.panel = None;
+                self.menu_error = None;
+            }
             if self.panel == Some(menu::Panel::Menu) {
                 self.menu_selected = 0;
             }
@@ -500,6 +505,7 @@ impl eframe::App for App {
             volume: status.volume,
             muted: status.muted,
             error: self.browser.error.is_some(),
+            subtitles: self.player.subtitles(),
         });
         if self.player.active() && !self.player.is_embedded() {
             if ctx.input(|i| i.viewport().close_requested()) {

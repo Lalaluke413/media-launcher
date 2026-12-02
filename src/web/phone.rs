@@ -17,6 +17,30 @@ pub(super) async fn control(cx: &Cx, action: String) -> Result<String> {
     command_message(cx, action_command(&action)).await
 }
 
+#[procedure("/remote/subtitle")]
+pub(super) async fn select_subtitle(cx: &Cx, entry: String, track: String) -> Result<String> {
+    let selection = entry
+        .parse::<i64>()
+        .ok()
+        .filter(|entry| *entry > 0)
+        .zip(if track == "off" {
+            Some(None)
+        } else {
+            track.parse::<i64>().ok().filter(|id| *id > 0).map(Some)
+        });
+    let Some((entry, track)) = selection else {
+        return Ok("Invalid subtitle selection".into());
+    };
+    command_message(
+        cx,
+        Some(super::Command::Subtitle(crate::player::SubtitleSelection {
+            entry,
+            track,
+        })),
+    )
+    .await
+}
+
 async fn command_message(cx: &Cx, command: Option<super::Command>) -> Result<String> {
     Ok(dispatch(cx, command)
         .await
@@ -89,6 +113,27 @@ pub(super) async fn remote(cx: &Cx) -> Result<impl View> {
                                 })
                             >(label)</button>
                         }
+                    </div>
+                    <div id="subtitle-controls" hidden=(true)>
+                        <label for="subtitles">"Subtitles"</label>
+                        <select id="subtitles" disabled=(true)
+                            @change=$(async |_event| {
+                                message.set(empty);
+                                let entry = raw!("document.getElementById('subtitles').dataset.entry", String::new());
+                                let track = raw!(
+                                    "(() => { const picker = document.getElementById('subtitles'); const requested = picker.value; picker.value = picker.dataset.selected; return requested; })()",
+                                    String::new()
+                                );
+                                let _reply = select_subtitle(entry, track);
+                                let result = raw!(
+                                    "await Promise.resolve(${_reply}).catch(() => 'The launcher did not confirm the command')",
+                                    String::new()
+                                );
+                                message.set(result);
+                            })
+                        >
+                            <option>"Loading subtitle tracks…"</option>
+                        </select>
                     </div>
                 </main>
             </body>

@@ -44,6 +44,82 @@ pub struct Property {
     pub format: c_int,
     pub data: *mut c_void,
 }
+pub const FORMAT_NODE: c_int = 6;
+const FORMAT_NODE_ARRAY: c_int = 7;
+const FORMAT_NODE_MAP: c_int = 8;
+
+#[repr(C)]
+pub union NodeValue {
+    pub integer: i64,
+    string: *const c_char,
+    list: *const NodeList,
+}
+
+#[repr(C)]
+pub struct Node {
+    pub value: NodeValue,
+    pub format: c_int,
+}
+
+#[repr(C)]
+struct NodeList {
+    count: c_int,
+    values: *const Node,
+    keys: *const *const c_char,
+}
+
+impl Node {
+    // Pointer-backed accessors require a valid mpv node whose contents are live.
+    pub unsafe fn string(&self) -> Option<&CStr> {
+        if self.format == 1 {
+            let ptr = unsafe { self.value.string };
+            if !ptr.is_null() {
+                return Some(unsafe { CStr::from_ptr(ptr) });
+            }
+        }
+        None
+    }
+
+    pub fn integer(&self) -> Option<i64> {
+        if self.format != 4 {
+            return None;
+        }
+        Some(unsafe { self.value.integer })
+    }
+
+    pub unsafe fn array(&self) -> &[Self] {
+        if self.format != FORMAT_NODE_ARRAY {
+            return &[];
+        }
+        unsafe { self.list() }.map_or(&[], |(values, _)| values)
+    }
+
+    pub unsafe fn field(&self, key: &CStr) -> Option<&Self> {
+        if self.format != FORMAT_NODE_MAP {
+            return None;
+        }
+        let (values, list) = unsafe { self.list()? };
+        if list.keys.is_null() {
+            return None;
+        }
+        let keys = unsafe { std::slice::from_raw_parts(list.keys, values.len()) };
+        keys.iter().zip(values).find_map(|(&ptr, value)| {
+            (!ptr.is_null() && unsafe { CStr::from_ptr(ptr) } == key).then_some(value)
+        })
+    }
+
+    unsafe fn list(&self) -> Option<(&[Self], &NodeList)> {
+        let list = unsafe { self.value.list.as_ref()? };
+        if list.count <= 0 || list.values.is_null() {
+            return None;
+        }
+        Some((
+            unsafe { std::slice::from_raw_parts(list.values, list.count as usize) },
+            list,
+        ))
+    }
+}
+
 #[repr(C)]
 pub struct Param {
     pub kind: c_int,
@@ -84,6 +160,8 @@ pub struct Api {
     pub create: unsafe extern "C" fn() -> *mut c_void,
     pub destroy: unsafe extern "C" fn(*mut c_void),
     pub initialize: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pub get_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    pub free_node: unsafe extern "C" fn(*mut Node),
     pub set_option: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
     pub command_sync: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
     pub command: unsafe extern "C" fn(*mut c_void, u64, *const *const c_char) -> c_int,
@@ -157,6 +235,8 @@ impl Api {
                 create: symbol!("mpv_create"),
                 destroy: symbol!("mpv_terminate_destroy"),
                 initialize: symbol!("mpv_initialize"),
+                get_property: symbol!("mpv_get_property"),
+                free_node: symbol!("mpv_free_node_contents"),
                 set_option: symbol!("mpv_set_option_string"),
                 command_sync: symbol!("mpv_command"),
                 command: symbol!("mpv_command_async"),

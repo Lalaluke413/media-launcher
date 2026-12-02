@@ -6,3 +6,5 @@ button{border:1px solid #555;background:#222;color:#fff;cursor:pointer}
 button:disabled{opacity:.4} #controls{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 #url-field{display:flex;gap:6px} #url-field input{min-width:0}
 #clear-url{flex:0 0 44px;padding:0;font-size:22px}
+#subtitle-controls{margin-top:12px}
+#subtitles{box-sizing:border-box;width:100%;margin-top:6px;padding:14px;border:1px solid #555;border-radius:6px;background:#222;color:#fff;font:inherit}

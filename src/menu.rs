@@ -5,6 +5,7 @@ use eframe::egui;
 pub enum Panel {
     Menu,
     Settings,
+    Subtitles,
     Bindings,
     Rebind(usize),
 }
@@ -80,12 +81,13 @@ impl App {
         match self.panel {
             Some(Panel::Menu) => {
                 if self.player.active() {
-                    4
+                    4 + usize::from(self.player.is_embedded())
                 } else {
                     3 + usize::from(self.phone.multiple())
                 }
             }
             Some(Panel::Settings) => 7,
+            Some(Panel::Subtitles) => subtitle_choices(self.player.subtitles().as_ref()).len() + 1,
             Some(Panel::Bindings) => 9,
             _ => 0,
         }
@@ -101,6 +103,10 @@ impl App {
                 if self.panel == Some(Panel::Bindings) {
                     self.panel = Some(Panel::Settings);
                     self.menu_selected = 4;
+                } else if self.panel == Some(Panel::Subtitles) {
+                    self.panel = Some(Panel::Menu);
+                    self.menu_selected = 3;
+                    self.menu_error = None;
                 } else if self.panel == Some(Panel::Settings) {
                     self.cancel_preferences(ctx);
                     self.panel = Some(Panel::Menu);
@@ -163,9 +169,32 @@ impl App {
                     self.cancel_preferences(ctx);
                     self.action(Action::Stop, ctx);
                 }
+                3 if self.player.active() && self.player.is_embedded() => {
+                    self.panel = Some(Panel::Subtitles);
+                    self.menu_selected = 0;
+                    self.menu_error = None;
+                    self.input.block();
+                }
                 3 if !self.player.active() => self.phone.cycle(),
                 _ => self.action(Action::Quit, ctx),
             },
+            Some(Panel::Subtitles) => {
+                let state = self.player.subtitles();
+                let choices = subtitle_choices(state.as_ref());
+                if let Some((track, _)) = choices.get(self.menu_selected)
+                    && let Some(state) = state
+                {
+                    self.menu_error = self
+                        .player
+                        .select_subtitle(crate::player::SubtitleSelection {
+                            entry: state.entry,
+                            track: *track,
+                        })
+                        .err();
+                } else {
+                    self.panel_action(Action::Back, ctx);
+                }
+            }
             Some(Panel::Settings) => match self.menu_selected {
                 0..=3 => self.adjust(1, ctx),
                 4 => {
@@ -249,18 +278,32 @@ impl App {
         let title = match panel {
             Panel::Menu => "Menu",
             Panel::Settings => "Settings",
+            Panel::Subtitles => "Subtitles",
             Panel::Bindings => "Controller buttons",
             Panel::Rebind(_) => "Assign button",
         };
+        let subtitles = (panel == Panel::Subtitles)
+            .then(|| self.player.subtitles())
+            .flatten();
         let mut rows: Vec<String> = match panel {
             Panel::Menu => if self.player.active() {
-                vec!["Resume", "Settings", "Stop playback", "Exit application"]
+                let mut rows = vec!["Resume", "Settings", "Stop playback"];
+                if self.player.is_embedded() {
+                    rows.push("Subtitles");
+                }
+                rows.push("Exit application");
+                rows
             } else {
                 vec!["Back to launcher", "Settings", "Exit application"]
             }
             .into_iter()
             .map(str::to_owned)
             .collect(),
+            Panel::Subtitles => subtitle_choices(subtitles.as_ref())
+                .into_iter()
+                .map(|(_, label)| label)
+                .chain(std::iter::once("Back".into()))
+                .collect(),
             Panel::Settings => {
                 let p = self.preferences.as_ref().unwrap();
                 vec![
@@ -299,6 +342,9 @@ impl App {
                     ui.label("Escape or physical B cancels. An assigned button swaps with its previous action.");
                     if ui.button("Cancel").clicked_by(egui::PointerButton::Primary) { clicked = Some(usize::MAX); }
                 } else {
+                    if panel == Panel::Subtitles && rows.len() == 1 {
+                        ui.label(if self.player.status().loading { "Loading subtitle tracks…" } else { "No subtitles available" });
+                    }
                     egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.65).show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                         let row_width = if show_phone { (ui.available_width() - 240.0).max(160.0) } else { ui.available_width() };
@@ -331,6 +377,30 @@ impl App {
         }
     }
 }
+fn subtitle_choices(state: Option<&crate::player::SubtitleState>) -> Vec<(Option<i64>, String)> {
+    let Some(state) = state.filter(|state| !state.tracks.is_empty()) else {
+        return Vec::new();
+    };
+    std::iter::once((None, "Off"))
+        .chain(
+            state
+                .tracks
+                .iter()
+                .map(|track| (Some(track.id), track.label.as_str())),
+        )
+        .map(|(id, label)| {
+            (
+                id,
+                if id == state.selected {
+                    format!("✓ {label}")
+                } else {
+                    label.into()
+                },
+            )
+        })
+        .collect()
+}
+
 fn rebind(
     bindings: &mut [config::ControllerButton; 7],
     index: usize,

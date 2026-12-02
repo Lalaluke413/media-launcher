@@ -1,8 +1,9 @@
 use super::{
-    PlaybackStatus,
+    PlaybackStatus, SubtitleSelection, SubtitleState,
     diagnostics::PlaybackFailure,
     mpv::{self, Api, Param},
     observation::{Kind, LuaMessage, MESSAGE, Timeline, diagnostic},
+    subtitles,
 };
 use crate::config::Settings;
 use eframe::{
@@ -46,6 +47,7 @@ pub struct Embedded {
     request_id: Cell<u64>,
     log: PathBuf,
     pub status: PlaybackStatus,
+    subtitle_state: Option<SubtitleState>,
     pub active: bool,
     render_error: Option<String>,
     save_on_stop: bool,
@@ -96,6 +98,7 @@ impl Embedded {
             request_id: Cell::new(100),
             log,
             status: PlaybackStatus::default(),
+            subtitle_state: None,
             active: false,
             render_error: None,
             save_on_stop: false,
@@ -194,6 +197,7 @@ impl Embedded {
                 );
             }
         }
+        player.observe_subtitles();
         let context = std::ptr::from_mut(player.notify.as_mut()).cast();
         unsafe { (player.api.wakeup)(core, Some(wake), context) };
         // eframe's resolver is borrowed only during construction. Keep the
@@ -374,6 +378,9 @@ impl Embedded {
     }
     fn init_command(&self, args: &[&str]) -> Result<(), String> {
         debug_assert!(self.render.is_null());
+        self.sync_command(args, "Configuring embedded mpv")
+    }
+    fn sync_command(&self, args: &[&str], operation: &str) -> Result<(), String> {
         let args = args
             .iter()
             .map(|a| CString::new(*a))
@@ -384,10 +391,9 @@ impl Embedded {
             .map(|arg| arg.as_ptr())
             .chain(std::iter::once(std::ptr::null()))
             .collect();
-        // Synchronous calls are confined to initialization, before GL rendering.
         self.api.check(
             unsafe { (self.api.command_sync)(self.core, pointers.as_ptr()) },
-            "Configuring embedded mpv",
+            operation,
         )
     }
     fn assert_owner(&self) {
@@ -447,6 +453,117 @@ impl Embedded {
         }
         self.api.check(result, "mpv command")
     }
+    fn observe_subtitles(&self) {
+        for name in [c"track-list", c"sid", c"sub-visibility"] {
+            // Request a change notification only. Read the current data after
+            // draining lifecycle events, since property events carry no entry ID.
+            let result = unsafe { (self.api.observe)(self.core, 0, name.as_ptr(), 0) };
+            if let Err(error) = self.api.check(result, "Observing subtitles") {
+                eprintln!("{error}");
+            }
+        }
+    }
+
+    fn int_property(&self, name: &CStr) -> Option<i64> {
+        let mut value = 0i64;
+        let result = unsafe {
+            (self.api.get_property)(
+                self.core,
+                name.as_ptr(),
+                4,
+                std::ptr::from_mut(&mut value).cast(),
+            )
+        };
+        (result >= 0).then_some(value)
+    }
+
+    fn playing_entry(&self) -> Option<i64> {
+        let index = self
+            .int_property(c"playlist-playing-pos")
+            .filter(|&pos| pos >= 0)?;
+        let property = CString::new(format!("playlist/{index}/id")).ok()?;
+        self.int_property(&property)
+    }
+
+    fn read_subtitles(&self, entry: i64) -> Option<SubtitleState> {
+        if self.playing_entry() != Some(entry) {
+            return None;
+        }
+        let mut node = mpv::Node {
+            value: mpv::NodeValue { integer: 0 },
+            format: 0,
+        };
+        // SAFETY: mpv initializes and owns the node contents on success.
+        let tracks = unsafe {
+            let result = (self.api.get_property)(
+                self.core,
+                c"track-list".as_ptr(),
+                mpv::FORMAT_NODE,
+                std::ptr::from_mut(&mut node).cast(),
+            );
+            if result < 0 {
+                return None;
+            }
+            let tracks = subtitles::tracks(&node);
+            (self.api.free_node)(&mut node);
+            tracks
+        };
+        let mut visible = 1i32;
+        unsafe {
+            (self.api.get_property)(
+                self.core,
+                c"sub-visibility".as_ptr(),
+                3,
+                std::ptr::from_mut(&mut visible).cast(),
+            );
+        }
+        let selected = (visible != 0)
+            .then(|| self.int_property(c"current-tracks/sub/id"))
+            .flatten();
+        (self.playing_entry() == Some(entry)).then_some(SubtitleState {
+            entry,
+            selected,
+            tracks,
+        })
+    }
+
+    pub fn subtitles(&self) -> Option<&SubtitleState> {
+        self.subtitle_state.as_ref()
+    }
+
+    pub fn select_subtitle(&mut self, selection: SubtitleSelection) -> Result<(), String> {
+        self.assert_owner();
+        if !self.active || self.status.loading || self.timeline.file != Some(selection.entry) {
+            return Err("The video has changed or is still loading".into());
+        }
+        let current = self
+            .read_subtitles(selection.entry)
+            .ok_or("Subtitle tracks are no longer available")?;
+        if let Some(id) = selection.track
+            && !current.tracks.iter().any(|track| track.id == id)
+        {
+            return Err("That subtitle track is no longer available".into());
+        }
+        let sid = selection
+            .track
+            .map_or_else(|| "no".to_owned(), |id| id.to_string());
+        if self.playing_entry() != Some(selection.entry) {
+            return Err("The video has changed".into());
+        }
+        self.sync_command(
+            &["set", "file-local-options/sid", &sid],
+            "Selecting subtitles",
+        )?;
+        if selection.track.is_some() {
+            self.sync_command(
+                &["set", "file-local-options/sub-visibility", "yes"],
+                "Showing subtitles",
+            )?;
+        }
+        self.subtitle_state = self.read_subtitles(selection.entry);
+        Ok(())
+    }
+
     pub fn launch(&mut self, media: &OsStr) -> Result<(), String> {
         self.assert_owner();
         if self.active {
@@ -456,6 +573,7 @@ impl Embedded {
         // consuming a deferred error report that application logic still needs.
         self.poll_inner(false);
         self.timeline.submit();
+        self.subtitle_state = None;
         self.command(&["set", "pause", "no"])?;
         self.command_native(
             vec![c"loadfile".into(), native_string(media)?, c"replace".into()],
@@ -481,6 +599,7 @@ impl Embedded {
         if let Some(error) = self.render_error.take() {
             let _ = self.command(&["stop"]);
             self.active = false;
+            self.subtitle_state = None;
             self.status = PlaybackStatus {
                 volume: self.status.volume,
                 muted: self.status.muted,
@@ -498,6 +617,7 @@ impl Embedded {
             )));
         }
         let mut finished = None;
+        let mut subtitles_changed = false;
         let mut finished_attempt = self.timeline.current;
         // SAFETY: timeout 0 is render-thread safe. Consume each payload before the
         // next wait_event invalidates it. Only this thread drains this handle.
@@ -536,8 +656,15 @@ impl Embedded {
                     {
                         finished = Some(self.api.check(event.error, "Playback command"));
                     }
+                    6 => {
+                        self.subtitle_state = None;
+                        self.status.loading = true;
+                    }
                     7 if self.active && !event.data.is_null() => {
                         let end = &*event.data.cast::<mpv::EndFile>();
+                        if self.timeline.file.is_none() {
+                            self.subtitle_state = None;
+                        }
                         // Redirects (e.g. playlist expansion) are not playback completion.
                         if end.reason != 5
                             && self.timeline.for_entry(end.entry) == self.timeline.current
@@ -550,7 +677,10 @@ impl Embedded {
                             });
                         }
                     }
-                    8 => self.status.loading = false,
+                    8 => {
+                        self.status.loading = false;
+                        subtitles_changed = true;
+                    }
                     22 if !event.data.is_null() => {
                         let property = &*event.data.cast::<mpv::Property>();
                         if property.name.is_null() {
@@ -575,6 +705,9 @@ impl Embedded {
                             }
                         }
                         match (name.to_bytes(), property.format) {
+                            (b"track-list" | b"sid" | b"sub-visibility", _) => {
+                                subtitles_changed = true;
+                            }
                             (b"options/save-position-on-quit", 3) if !property.data.is_null() => {
                                 self.save_on_stop = *property.data.cast::<i32>() != 0;
                             }
@@ -603,8 +736,15 @@ impl Embedded {
                 }
             }
         }
+        if subtitles_changed && self.active && !self.status.loading {
+            self.subtitle_state = self
+                .timeline
+                .file
+                .and_then(|entry| self.read_subtitles(entry));
+        }
         if let Some(result) = finished {
             self.active = false;
+            self.subtitle_state = None;
             self.status = PlaybackStatus {
                 volume: self.status.volume,
                 muted: self.status.muted,

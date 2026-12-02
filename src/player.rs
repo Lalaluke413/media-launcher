@@ -4,6 +4,8 @@ mod external;
 mod mpv;
 mod observation;
 mod sanitize;
+mod subtitles;
+pub use subtitles::{SubtitleSelection, SubtitleState};
 
 use crate::config::{PlayerBackend, Settings};
 use eframe::egui;
@@ -99,6 +101,18 @@ impl Player {
         match &self.backend {
             Backend::Embedded(player) => player.lock().unwrap().status,
             _ => PlaybackStatus::default(),
+        }
+    }
+    pub fn subtitles(&self) -> Option<SubtitleState> {
+        match &self.backend {
+            Backend::Embedded(player) => player.lock().unwrap().subtitles().cloned(),
+            _ => None,
+        }
+    }
+    pub fn select_subtitle(&self, selection: SubtitleSelection) -> Result<(), String> {
+        match &self.backend {
+            Backend::Embedded(player) => player.lock().unwrap().select_subtitle(selection),
+            _ => Err("Subtitle controls require embedded playback".into()),
         }
     }
     pub fn paint(&self, ui: &mut egui::Ui) {

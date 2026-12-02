@@ -2,7 +2,7 @@
 use eframe::egui;
 use media_launcher::{
     config::{Config, Settings},
-    player::Player,
+    player::{Player, SubtitleSelection},
 };
 use std::{
     fs,
@@ -29,6 +29,7 @@ struct Smoke {
     phase: u8,
     paused_at: f64,
     captured: bool,
+    subtitle_entry: Option<i64>,
 }
 impl Smoke {
     fn step(&mut self, ctx: &egui::Context) -> Result<bool, String> {
@@ -142,15 +143,126 @@ impl Smoke {
                 if !self.script_marker.exists() {
                     return Err("User mpv script/options were not preserved".into());
                 }
+                let state = self
+                    .player
+                    .subtitles()
+                    .ok_or("Caption tracks were not discovered")?;
+                let english = state
+                    .tracks
+                    .iter()
+                    .find(|track| track.label.starts_with("en"))
+                    .ok_or("English caption missing")?;
+                let french = state
+                    .tracks
+                    .iter()
+                    .find(|track| track.label.starts_with("fr"))
+                    .ok_or("French caption missing")?;
+                if state.selected != Some(french.id) {
+                    return Err(format!(
+                        "mpv's French subtitle preference was not preserved: {state:?}"
+                    ));
+                }
+                self.subtitle_entry = Some(state.entry);
+                self.player.select_subtitle(SubtitleSelection {
+                    entry: state.entry,
+                    track: Some(english.id),
+                })?;
+                self.player.command(&["set", "pause", "yes"])?;
+                self.checkpoint = Instant::now();
+                self.phase = 11;
+            }
+            11 if status.paused && self.checkpoint.elapsed() > Duration::from_millis(150) => {
+                let state = self
+                    .player
+                    .subtitles()
+                    .ok_or("Caption tracks disappeared")?;
+                let selected = state
+                    .tracks
+                    .iter()
+                    .find(|track| Some(track.id) == state.selected);
+                if !selected.is_some_and(|track| track.label.starts_with("en")) {
+                    return Err(format!("Requested caption was not selected: {state:?}"));
+                }
+                if let Some(image) = ctx.input(|input| {
+                    input.events.iter().find_map(|event| match event {
+                        egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                        _ => None,
+                    })
+                }) {
+                    let white = image.pixels[image.size[0] * (image.size[1] / 2)..]
+                        .iter()
+                        .filter(|pixel| pixel.r() > 225 && pixel.g() > 225 && pixel.b() > 225)
+                        .count();
+                    if white < 20 {
+                        return Err(
+                            "Selected subtitles were not visible in the rendered video".into()
+                        );
+                    }
+                    self.player.select_subtitle(SubtitleSelection {
+                        entry: state.entry,
+                        track: None,
+                    })?;
+                    self.phase = 12;
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                }
+            }
+            12 if self
+                .player
+                .subtitles()
+                .is_some_and(|state| state.selected.is_none()) =>
+            {
                 self.player.command(&["stop"])?;
                 self.phase = 9;
             }
             9 if ended.is_some() => {
                 ended.unwrap()?;
+                self.player.launch(
+                    &self.settings,
+                    std::ffi::OsStr::new("https://media-launcher.invalid/embedded/next"),
+                )?;
+                self.phase = 13;
+            }
+            13 if !status.loading && status.position.is_some_and(|p| p > 0.05) => {
+                let state = self
+                    .player
+                    .subtitles()
+                    .ok_or("New video has no caption data")?;
+                if !state
+                    .tracks
+                    .iter()
+                    .any(|track| Some(track.id) == state.selected && track.label.starts_with("fr"))
+                {
+                    return Err(format!(
+                        "The previous selection overrode the default: {state:?}"
+                    ));
+                }
+                self.player.command(&["stop"])?;
+                self.phase = 14;
+            }
+            14 if ended.is_some() => {
+                ended.unwrap()?;
                 self.player.launch(&self.settings, self.media.as_os_str())?;
                 self.phase = 10;
             }
             10 if !status.loading && status.position.is_some_and(|p| p > 0.05) => {
+                if self
+                    .player
+                    .subtitles()
+                    .is_none_or(|state| !state.tracks.is_empty())
+                {
+                    return Err("The new file inherited old subtitle tracks".into());
+                }
+                if self
+                    .player
+                    .select_subtitle(SubtitleSelection {
+                        entry: self.subtitle_entry.unwrap(),
+                        track: None,
+                    })
+                    .is_ok()
+                {
+                    return Err("A stale subtitle selection reached the new file".into());
+                }
                 // on_exit must free a renderer while it is actively playing.
                 return Ok(true);
             }
@@ -240,6 +352,8 @@ end)
         format!("--config-dir={}", mpv_config.display()),
         format!("--watch-later-dir={}", watch_later.display()),
         "--ao=null".into(),
+        "--slang=fr".into(),
+        "--sub-font-size=32".into(),
         "--hwdec=no".into(),
         "--script-opts-append=ytdl_hook-try_ytdl_first=yes".into(),
     ];
@@ -277,10 +391,14 @@ end)
         r#"from pathlib import Path
 from yt_dlp.extractor.common import InfoExtractor
 class EmbeddedCheckIE(InfoExtractor):
-    _VALID_URL = r'https://media-launcher.invalid/embedded/(?P<id>test)'
+    _VALID_URL = r'https://media-launcher.invalid/embedded/(?P<id>test|next)'
     def _real_extract(self, url):
         Path(r"{}").write_text('loaded')
-        return {{'id': 'test', 'title': 'Embedded test', 'url': '{url}', 'ext': 'y4m'}}
+        return {{'id': 'test', 'title': 'Embedded test', 'url': '{url}', 'ext': 'y4m',
+                 'subtitles': {{
+                    'en': [{{'ext': 'srt', 'data': '1\n00:00:00,000 --> 00:00:04,000\nTEST CAPTION\n'}}],
+                    'fr': [{{'ext': 'srt', 'data': '1\n00:00:00,000 --> 00:00:04,000\nSOUS-TITRE\n'}}],
+                 }}}}
 "#,
         marker.display()
     );
@@ -334,6 +452,7 @@ class EmbeddedCheckIE(InfoExtractor):
                 phase: 0,
                 paused_at: 0.0,
                 captured: false,
+                subtitle_entry: None,
             }))
         }),
     )

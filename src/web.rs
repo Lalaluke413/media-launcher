@@ -1,6 +1,9 @@
 mod phone;
 
-use crate::input::Action;
+use crate::{
+    input::Action,
+    player::{SubtitleSelection, SubtitleState},
+};
 use eframe::egui;
 use serde::Serialize;
 use std::{
@@ -31,6 +34,7 @@ type CommandResult = std::result::Result<(), String>;
 
 pub enum Command {
     Play(String),
+    Subtitle(SubtitleSelection),
     Action(Action),
 }
 
@@ -50,6 +54,7 @@ pub struct Status {
     pub volume: f64,
     pub muted: bool,
     pub error: bool,
+    pub subtitles: Option<SubtitleState>,
 }
 
 impl Status {
@@ -62,7 +67,7 @@ impl Status {
             } else {
                 0.0
             },
-            ..*self
+            ..self.clone()
         }
     }
 }
@@ -160,6 +165,7 @@ async fn serve(
         .page(phone::remote)
         .route(phone::play_url)
         .route(phone::control)
+        .route(phone::select_subtitle)
         .route(phone::runtime_script)
         .route(phone::status_script)
         .route(phone::stylesheet)
@@ -494,6 +500,22 @@ mod tests {
         );
         incoming.reply.send(Ok(())).unwrap();
         assert!(response.join().unwrap().starts_with("HTTP/1.1 303"));
+
+        let invalid = procedure(addr, "/remote/subtitle", r#"["7","auto"]"#);
+        assert!(invalid.contains("Invalid subtitle selection"));
+        assert!(server.try_recv().is_none());
+
+        let response = thread::spawn(move || procedure(addr, "/remote/subtitle", r#"["7","off"]"#));
+        let incoming = next_command(&server);
+        assert!(matches!(
+            incoming.command,
+            Command::Subtitle(SubtitleSelection {
+                entry: 7,
+                track: None
+            })
+        ));
+        incoming.reply.send(Ok(())).unwrap();
+        assert!(response.join().unwrap().starts_with("HTTP/1.1 200"));
 
         let response = procedure(addr, "/remote/control", r#"["pause"]"#);
         assert!(response.contains("did not confirm"), "{response}");

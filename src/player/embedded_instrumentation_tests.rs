@@ -36,6 +36,7 @@ fn headless_with_observer(executable: &std::path::Path, source: &str) -> Embedde
         request_id: Cell::new(100),
         log: PathBuf::from("native-test"),
         status: PlaybackStatus::default(),
+        subtitle_state: None,
         active: false,
         render_error: None,
         save_on_stop: false,
@@ -57,6 +58,7 @@ fn headless_with_observer(executable: &std::path::Path, source: &str) -> Embedde
     p.api
         .check(unsafe { (p.api.initialize)(core) }, "init")
         .unwrap();
+    p.observe_subtitles();
     p.initialize_observer_source(source, Duration::from_secs(2))
         .unwrap();
     p

@@ -119,6 +119,11 @@ as local controls and work while the TV menu is open. The Topcoat page receives
 live status over server-sent events, with periodic status checks while the
 stream reconnects. The launcher embeds the browser assets in its executable.
 
+During embedded playback, choose **Subtitles** in the TV menu or on the phone
+to select a track or turn the primary subtitle track off. Online captions depend
+on what the source makes available to mpv and yt-dlp. Local tracks detected by
+mpv appear in the same picker.
+
 ## Browsing and controls
 
 Lists immediate folders and videos, with folders first. No database, indexing,

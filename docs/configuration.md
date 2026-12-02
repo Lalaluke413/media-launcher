@@ -106,6 +106,17 @@ configuration still loads unless explicitly disabled by your options. The
 launcher supplies the `config-locations` raw option, so an existing mpv setting
 for that key is replaced; use `yt_dlp.args` to include those extra files.
 
+### Online captions
+
+mpv's built-in yt-dlp hook requests published subtitles from supported sites.
+Media Launcher lists the tracks that mpv loads. To also request machine-generated
+captions where available, add `'--write-auto-subs'` to the existing `[yt_dlp]`
+`args` list. Restart the launcher after editing this setting.
+
+You can set a default subtitle language in mpv.conf with `slang=en`, or add
+`'--slang=en'` to `[player].args`. A selection made in the TV or phone picker
+applies to the current video.
+
 ## Application window
 
 `window.mode` accepts `fullscreen` (the default), `windowed`, or `maximized`.
