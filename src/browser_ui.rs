@@ -3,6 +3,7 @@ use eframe::egui;
 use std::time::Duration;
 
 const ROW_HEIGHT: f32 = 52.0;
+const LABEL_FADE_WIDTH: f32 = 48.0;
 const COLUMN_SLIDE_DURATION: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy)]
 enum ColumnRole {
@@ -128,44 +129,42 @@ pub fn show(
                 ColumnRole::Current => egui::Color32::WHITE,
                 ColumnRole::Ancestor => egui::Color32::from_gray(135),
             };
-            match state {
-                RowState::Focused => {
-                    painter.rect_filled(row_rect, 0.0, egui::Color32::from_gray(65));
-                }
-                RowState::PathSelected => {
-                    painter.rect_filled(row_rect, 0.0, egui::Color32::from_gray(35));
-                }
-                RowState::Normal => {}
+            let background = match state {
+                RowState::Focused => egui::Color32::from_gray(65),
+                RowState::PathSelected => egui::Color32::from_gray(35),
+                RowState::Normal => ui.visuals().panel_fill,
+            };
+            if !matches!(state, RowState::Normal) {
+                painter.rect_filled(row_rect, 0.0, background);
             }
             let galley = painter.layout_no_wrap(
                 entry.name.to_string_lossy().into_owned(),
                 font.clone(),
                 foreground,
             );
-            let overflow = galley.size().x > render_width - 2.0 * COLUMN_PADDING_X;
             let text_clip = row_rect
                 .shrink2(egui::vec2(COLUMN_PADDING_X, 0.0))
                 .intersect(clip);
-            painter.with_clip_rect(text_clip).galley(
-                egui::pos2(
+            if text_clip.is_positive() {
+                let text_origin = egui::pos2(
                     x + COLUMN_PADDING_X,
                     row_rect.center().y - galley.size().y / 2.0,
-                ),
-                galley,
-                foreground,
-            );
-            if overflow {
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(
-                            rect.right() - COLUMN_PADDING_X - 12.0,
-                            row_rect.center().y - 12.0,
-                        ),
-                        egui::vec2(12.0, 24.0),
-                    ),
-                    0.0,
-                    foreground,
                 );
+                let overflow = text_origin.x + galley.size().x > text_clip.right();
+                let text_painter = painter.with_clip_rect(text_clip);
+                text_painter.galley(text_origin, galley, foreground);
+                if overflow {
+                    let mut fade_rect = text_clip;
+                    fade_rect.min.x = (fade_rect.right() - LABEL_FADE_WIDTH).max(fade_rect.left());
+                    let mut fade = egui::Mesh::default();
+                    fade.colored_vertex(fade_rect.left_top(), egui::Color32::TRANSPARENT);
+                    fade.colored_vertex(fade_rect.right_top(), background);
+                    fade.colored_vertex(fade_rect.right_bottom(), background);
+                    fade.colored_vertex(fade_rect.left_bottom(), egui::Color32::TRANSPARENT);
+                    fade.add_triangle(0, 1, 2);
+                    fade.add_triangle(0, 2, 3);
+                    text_painter.add(egui::Shape::mesh(fade));
+                }
             }
             if matches!(role, ColumnRole::Current)
                 && ui
