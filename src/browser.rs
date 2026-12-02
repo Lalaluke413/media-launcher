@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::OsString,
     fs,
@@ -12,6 +13,19 @@ pub struct Entry {
     pub directory: bool,
     pub size_bytes: Option<u64>,
 }
+
+impl Entry {
+    pub fn display_name(&self) -> Cow<'_, str> {
+        let name = self.name.to_string_lossy();
+        if self.directory {
+            Cow::Owned(format!("{name}/"))
+        } else {
+            name
+        }
+    }
+}
+
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "m4v", "webm", "avi", "mov", "ts", "m2ts"];
 
 pub fn scan(root: &Path, directory: &Path) -> Result<Vec<Entry>, String> {
     let canonical = directory
@@ -36,10 +50,12 @@ pub fn scan(root: &Path, directory: &Path) -> Result<Vec<Entry>, String> {
             continue;
         }
         let path = directory.join(&name);
-        let target = match path.canonicalize() {
-            Ok(p) if p.starts_with(root) => p,
-            _ => continue,
+        let Ok(target) = path.canonicalize() else {
+            continue;
         };
+        if !target.starts_with(root) {
+            continue;
+        }
         let metadata = match fs::metadata(target) {
             Ok(m) => m,
             Err(e) => {
@@ -48,22 +64,28 @@ pub fn scan(root: &Path, directory: &Path) -> Result<Vec<Entry>, String> {
             }
         };
         let directory = metadata.is_dir();
-        let video = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| {
-                ["mp4", "mkv", "m4v", "webm", "avi", "mov", "ts", "m2ts"]
-                    .iter()
-                    .any(|v| ext.eq_ignore_ascii_case(v))
-            });
-        if directory || (metadata.is_file() && video) {
-            entries.push(Entry {
-                path,
-                name,
-                directory,
-                size_bytes: metadata.is_file().then(|| metadata.len()),
-            });
-        }
+        let size_bytes = if directory {
+            None
+        } else if metadata.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    VIDEO_EXTENSIONS
+                        .iter()
+                        .any(|video| ext.eq_ignore_ascii_case(video))
+                })
+        {
+            Some(metadata.len())
+        } else {
+            continue;
+        };
+        entries.push(Entry {
+            path,
+            name,
+            directory,
+            size_bytes,
+        });
     }
     entries.sort_by(|a, b| {
         b.directory
@@ -95,7 +117,7 @@ pub fn column_width(entries: &[Entry], mut measure: impl FnMut(&str) -> f32) -> 
     let mut widths: Vec<_> = entries
         .iter()
         .filter(|e| e.directory)
-        .map(|e| measure(&e.name.to_string_lossy()))
+        .map(|e| measure(&e.display_name()))
         .collect();
     if widths.is_empty() {
         return MIN_COLUMN_WIDTH;
@@ -273,7 +295,9 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            column_width(&entries, |name| 100.0 + name.parse::<f32>().unwrap() * 20.0),
+            column_width(&entries, |name| {
+                100.0 + name.strip_suffix('/').unwrap().parse::<f32>().unwrap() * 20.0
+            }),
             276.0
         );
         assert_eq!(column_width(&entries, |_| 1.0), MIN_COLUMN_WIDTH);
@@ -360,7 +384,9 @@ mod tests {
         let entries = scan(&root, &root).unwrap();
         assert_eq!(entries.len(), 6);
         assert_eq!(entries[0].name, "folder");
+        assert_eq!(entries[0].display_name(), "folder/");
         assert_eq!(entries[1].name, "A.mkv");
+        assert_eq!(entries[1].display_name(), "A.mkv");
         assert_eq!(entries[2].name, "b.mkv");
         let outside = tempfile::tempdir().unwrap();
         assert!(scan(&root, outside.path()).is_err());
