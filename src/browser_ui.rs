@@ -137,8 +137,11 @@ pub fn show(
                 }
                 RowState::Normal => {}
             }
-            let galley =
-                painter.layout_no_wrap(entry.display_name().into_owned(), font.clone(), foreground);
+            let galley = painter.layout_no_wrap(
+                entry.name.to_string_lossy().into_owned(),
+                font.clone(),
+                foreground,
+            );
             let overflow = galley.size().x > render_width - 2.0 * COLUMN_PADDING_X;
             let text_clip = row_rect
                 .shrink2(egui::vec2(COLUMN_PADDING_X, 0.0))

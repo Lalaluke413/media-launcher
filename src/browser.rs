@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::HashMap,
     ffi::OsString,
     fs,
@@ -9,20 +8,10 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
+    /// The label shown in the browser, including the trailing slash for directories.
     pub name: OsString,
     pub directory: bool,
     pub size_bytes: Option<u64>,
-}
-
-impl Entry {
-    pub fn display_name(&self) -> Cow<'_, str> {
-        let name = self.name.to_string_lossy();
-        if self.directory {
-            Cow::Owned(format!("{name}/"))
-        } else {
-            name
-        }
-    }
 }
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "m4v", "webm", "avi", "mov", "ts", "m2ts"];
@@ -45,7 +34,7 @@ pub fn scan(root: &Path, directory: &Path) -> Result<Vec<Entry>, String> {
                 continue;
             }
         };
-        let name = child.file_name();
+        let mut name = child.file_name();
         if name.as_encoded_bytes().starts_with(b".") {
             continue;
         }
@@ -65,6 +54,7 @@ pub fn scan(root: &Path, directory: &Path) -> Result<Vec<Entry>, String> {
         };
         let directory = metadata.is_dir();
         let size_bytes = if directory {
+            name.push("/");
             None
         } else if metadata.is_file()
             && path
@@ -88,15 +78,17 @@ pub fn scan(root: &Path, directory: &Path) -> Result<Vec<Entry>, String> {
         });
     }
     entries.sort_by(|a, b| {
+        let a_name = a.path.file_name().unwrap_or_default();
+        let b_name = b.path.file_name().unwrap_or_default();
         b.directory
             .cmp(&a.directory)
             .then_with(|| {
-                a.name
+                a_name
                     .to_string_lossy()
                     .to_lowercase()
-                    .cmp(&b.name.to_string_lossy().to_lowercase())
+                    .cmp(&b_name.to_string_lossy().to_lowercase())
             })
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a_name.cmp(b_name))
     });
     Ok(entries)
 }
@@ -117,7 +109,7 @@ pub fn column_width(entries: &[Entry], mut measure: impl FnMut(&str) -> f32) -> 
     let mut widths: Vec<_> = entries
         .iter()
         .filter(|e| e.directory)
-        .map(|e| measure(&e.display_name()))
+        .map(|e| measure(&e.name.to_string_lossy()))
         .collect();
     if widths.is_empty() {
         return MIN_COLUMN_WIDTH;
@@ -289,7 +281,7 @@ mod tests {
         let entries: Vec<_> = (0..10)
             .map(|n| Entry {
                 path: PathBuf::from(n.to_string()),
-                name: n.to_string().into(),
+                name: format!("{n}/").into(),
                 directory: true,
                 size_bytes: None,
             })
@@ -351,7 +343,7 @@ mod tests {
         b.back();
         assert_eq!(b.columns.len(), 1);
         assert_eq!(b.current().unwrap().entries.len(), 2);
-        assert_eq!(b.selected_entry().unwrap().name, "child");
+        assert_eq!(b.selected_entry().unwrap().name, "child/");
         b.back();
         assert_eq!(b.columns.len(), 1);
     }
@@ -383,10 +375,9 @@ mod tests {
         fs::create_dir(root.join(".secret")).unwrap();
         let entries = scan(&root, &root).unwrap();
         assert_eq!(entries.len(), 6);
-        assert_eq!(entries[0].name, "folder");
-        assert_eq!(entries[0].display_name(), "folder/");
+        assert_eq!(entries[0].name, "folder/");
+        assert_eq!(entries[0].path, root.join("folder"));
         assert_eq!(entries[1].name, "A.mkv");
-        assert_eq!(entries[1].display_name(), "A.mkv");
         assert_eq!(entries[2].name, "b.mkv");
         let outside = tempfile::tempdir().unwrap();
         assert!(scan(&root, outside.path()).is_err());

@@ -623,7 +623,7 @@ impl eframe::App for App {
                     .unwrap_or_default();
                 let entry = self.browser.selected_entry();
                 let name = entry
-                    .map(|entry| entry.display_name().into_owned())
+                    .map(|entry| entry.name.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let size = entry
                     .and_then(|entry| entry.size_bytes)
