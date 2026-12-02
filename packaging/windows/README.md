@@ -3,7 +3,7 @@
 Run from a Windows checkout, using Windows PowerShell 5.1 or PowerShell 7.
 Prerequisites:
 
-- Rust 1.88+ with target `x86_64-pc-windows-msvc` (install with rustup if needed).
+- Rust 1.99+ with target `x86_64-pc-windows-msvc` (install with rustup if needed).
 - Visual Studio Build Tools: desktop C++ workload and Windows SDK.
 - 7-Zip (7z.exe on PATH or in its default Program Files location).
 - Windows' `curl.exe` on PATH (included with current Windows 10/11).

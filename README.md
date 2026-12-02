@@ -9,7 +9,7 @@ in [packaging/windows](packaging/windows/README.md) and
 
 ## Build and run
 
-Install Rust 1.88 or newer with Cargo and a native C/C++ linker. On Windows,
+Install Rust 1.99 or newer with Cargo and a native C/C++ linker. On Windows,
 use the MSVC Rust toolchain and Visual Studio Build Tools with the desktop C++
 workload and Windows SDK. On Linux, install pkg-config and libudev development
 files, plus your desktop's Wayland/X11, libxkbcommon, and OpenGL/EGL libraries.
@@ -115,7 +115,9 @@ at a time. Use `--listen 127.0.0.1:8765` for access from this computer only, or
 no authentication and is intended for a trusted local network. The phone page
 also shows playback status and provides pause, seek, volume, mute, and stop
 controls for embedded playback. Those commands use the same application actions
-as local controls and work while the TV menu is open.
+as local controls and work while the TV menu is open. The Topcoat page receives
+live status over server-sent events, with periodic status checks while the
+stream reconnects. The launcher embeds the browser assets in its executable.
 
 ## Browsing and controls
 

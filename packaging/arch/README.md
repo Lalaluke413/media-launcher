@@ -7,7 +7,8 @@ No other Linux distribution packaging is included in this pass.
 
 ## Test the current checkout
 
-Install the standard Arch packaging tools (`base-devel`) and use a disposable
+Install the standard Arch packaging tools (`base-devel`) and Rust 1.99 or newer.
+Use a disposable
 build directory. The upstream Git source will not contain uncommitted work;
 override the source to point at this checkout for the first test:
 

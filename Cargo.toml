@@ -2,7 +2,7 @@
 name = "media-launcher"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.99"
 license = "MIT"
 description = "A minimal controller-operated filesystem video launcher"
 
@@ -19,6 +19,12 @@ tempfile = "3"
 toml = "1.1.6"
 
 serde_json = "1"
+topcoat = { version = "=0.12.1", default-features = false, features = ["asset", "runtime", "serve", "sse"] }
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+futures-util = "0.3"
 
 [dev-dependencies]
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "wayland"] }
+
+[build-dependencies]
+topcoat = { version = "=0.12.1", default-features = false, features = ["asset", "runtime"] }

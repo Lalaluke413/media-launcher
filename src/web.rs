@@ -1,23 +1,45 @@
-use eframe::egui;
-use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::mpsc::{self, Receiver, Sender},
-    time::Duration,
-};
+mod phone;
 
 use crate::input::Action;
-use std::sync::{Arc, Mutex};
+use eframe::egui;
+use serde::Serialize;
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, oneshot, watch},
+};
+use topcoat::{
+    Result,
+    context::{Cx, context},
+    router::{
+        BodyLimit, Router, RouterService, StatusCode,
+        content::{
+            Json,
+            sse::{Event, KeepAlive, Sse},
+        },
+        header, request, route,
+    },
+    runtime::RuntimeLayer,
+};
+
+type CommandResult = std::result::Result<(), String>;
 
 pub enum Command {
     Play(String),
     Action(Action),
 }
+
 pub struct Request {
     pub command: Command,
-    pub reply: Sender<Result<(), String>>,
+    pub reply: oneshot::Sender<CommandResult>,
 }
-#[derive(Default, Clone)]
+
+#[derive(Default, Clone, PartialEq, Serialize)]
 pub struct Status {
     pub active: bool,
     pub embedded: bool,
@@ -29,124 +51,219 @@ pub struct Status {
     pub muted: bool,
     pub error: bool,
 }
+
 impl Status {
-    fn json(&self) -> String {
-        fn number(value: Option<f64>) -> String {
-            value
-                .filter(|v| v.is_finite())
-                .map_or("null".into(), |v| v.to_string())
+    fn display_snapshot(&self) -> Self {
+        Self {
+            position: self.position.filter(|v| v.is_finite()).map(f64::floor),
+            duration: self.duration.filter(|v| v.is_finite()).map(f64::floor),
+            volume: if self.volume.is_finite() {
+                self.volume.round()
+            } else {
+                0.0
+            },
+            ..*self
         }
-        format!(
-            r#"{{"active":{},"embedded":{},"loading":{},"paused":{},"position":{},"duration":{},"volume":{},"muted":{},"error":{}}}"#,
-            self.active,
-            self.embedded,
-            self.loading,
-            self.paused,
-            number(self.position),
-            number(self.duration),
-            number(Some(self.volume)),
-            self.muted,
-            self.error
-        )
     }
 }
+
 pub struct Server {
-    requests: Receiver<Request>,
+    requests: mpsc::Receiver<Request>,
     status: Arc<Mutex<Status>>,
-    endpoint: Arc<Mutex<Option<Result<SocketAddr, String>>>>,
+    snapshots: watch::Sender<Status>,
+    endpoint: Arc<Mutex<Option<std::result::Result<SocketAddr, String>>>>,
+    _shutdown: oneshot::Sender<()>,
 }
+
+struct WebState {
+    requests: mpsc::SyncSender<Request>,
+    ctx: egui::Context,
+    status: Arc<Mutex<Status>>,
+    snapshots: watch::Receiver<Status>,
+    streams: Arc<Semaphore>,
+}
+
 impl Server {
     pub fn new(address: SocketAddr, ctx: egui::Context) -> Self {
-        let (send, requests) = mpsc::channel();
+        let (send, requests) = mpsc::sync_channel(32);
         let status = Arc::new(Mutex::new(Status::default()));
-        let shared = status.clone();
+        let (snapshots, latest) = watch::channel(Status::default());
         let endpoint = Arc::new(Mutex::new(None));
+        let (shutdown, stopped) = oneshot::channel();
+        let state = WebState {
+            requests: send,
+            ctx: ctx.clone(),
+            status: status.clone(),
+            snapshots: latest,
+            streams: Arc::new(Semaphore::new(8)),
+        };
         let bound = endpoint.clone();
-        std::thread::spawn(move || serve(address, send, ctx, shared, bound));
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .and_then(|runtime| runtime.block_on(serve(address, state, &bound, stopped)));
+            if let Err(error) = result {
+                eprintln!("Web server on {address}: {error}");
+                *bound.lock().unwrap() = Some(Err(error.to_string()));
+                ctx.request_repaint();
+            }
+        });
         Self {
             requests,
             status,
+            snapshots,
             endpoint,
+            _shutdown: shutdown,
         }
     }
-    pub fn endpoint(&self) -> Option<Result<SocketAddr, String>> {
+
+    pub fn endpoint(&self) -> Option<std::result::Result<SocketAddr, String>> {
         self.endpoint.lock().unwrap().clone()
     }
+
     pub fn try_recv(&self) -> Option<Request> {
-        self.requests.try_recv().ok()
+        // Skip commands whose HTTP request timed out while waiting in the queue.
+        self.requests
+            .try_iter()
+            .find(|request| !request.reply.is_closed())
     }
+
     pub fn publish(&self, status: Status) {
+        let snapshot = status.display_snapshot();
         *self.status.lock().unwrap() = status;
-    }
-}
-fn serve(
-    address: SocketAddr,
-    requests: Sender<Request>,
-    ctx: egui::Context,
-    status: Arc<Mutex<Status>>,
-    endpoint: Arc<Mutex<Option<Result<SocketAddr, String>>>>,
-) {
-    let listener = match TcpListener::bind(address) {
-        Ok(listener) => listener,
-        Err(e) => {
-            *endpoint.lock().unwrap() = Some(Err(e.to_string()));
-            ctx.request_repaint();
-            eprintln!("Could not start web server on {address}: {e}");
-            return;
-        }
-    };
-    *endpoint.lock().unwrap() = Some(listener.local_addr().map_err(|e| e.to_string()));
-    ctx.request_repaint();
-    eprintln!("Web player listening on http://{address}");
-    for stream in listener.incoming() {
-        match stream {
-            Ok(mut stream) => handle(&mut stream, &requests, &ctx, &status),
-            Err(e) => eprintln!("Web server connection failed: {e}"),
-        }
-    }
-}
-// A request can span TCP reads. Cap both header and body rather than accepting
-// whatever happened to arrive in the first packet.
-fn read_request(stream: &mut impl Read) -> Option<String> {
-    let mut bytes = Vec::new();
-    loop {
-        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            let header = std::str::from_utf8(&bytes[..end]).ok()?;
-            let mut length = None;
-            for line in header.lines().skip(1) {
-                let (name, value) = line.split_once(':')?;
-                if name.eq_ignore_ascii_case("transfer-encoding") {
-                    return None;
-                }
-                if name.eq_ignore_ascii_case("content-length") {
-                    if length.is_some() {
-                        return None;
-                    }
-                    length = Some(value.trim().parse::<usize>().ok()?);
-                }
+        self.snapshots.send_if_modified(|current| {
+            if *current == snapshot {
+                return false;
             }
-            let total = (end + 4).checked_add(length.unwrap_or(0))?;
-            if total > 8192 {
+            *current = snapshot;
+            true
+        });
+    }
+}
+
+async fn serve(
+    address: SocketAddr,
+    state: WebState,
+    endpoint: &Mutex<Option<std::result::Result<SocketAddr, String>>>,
+    stopped: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(address).await?;
+    let address = listener.local_addr()?;
+    *endpoint.lock().unwrap() = Some(Ok(address));
+    state.ctx.request_repaint();
+    eprintln!("Web player listening on http://{address}");
+    let router = Router::builder()
+        .with(state)
+        .with(BodyLimit::max(8192))
+        .layer(RuntimeLayer::new())
+        .page(phone::remote)
+        .route(phone::play_url)
+        .route(phone::control)
+        .route(phone::runtime_script)
+        .route(phone::status_script)
+        .route(phone::stylesheet)
+        .route(get_status)
+        .route(events)
+        .route(legacy_play)
+        .route(legacy_control)
+        .build();
+    let service = RouterService::new(router).shutdown_timeout(Duration::from_secs(2));
+    topcoat::serve_until(listener, service, async {
+        let _ = stopped.await;
+    })
+    .await
+}
+
+#[route(GET "/status")]
+async fn get_status(
+    cx: &Cx,
+) -> Result<(
+    [(topcoat::router::HeaderName, &'static str); 1],
+    Json<Status>,
+)> {
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(context::<WebState>(cx).status.lock().unwrap().clone()),
+    ))
+}
+
+#[route(GET "/events")]
+async fn events(cx: &Cx) -> Result<Sse<impl futures_util::Stream<Item = Result<Event>> + use<>>> {
+    let state = context::<WebState>(cx);
+    let permit = state
+        .streams
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| topcoat::router::error::service_unavailable(2))?;
+    let snapshots = state.snapshots.clone();
+    let stream = futures_util::stream::unfold(
+        (snapshots, permit, true),
+        |(mut snapshots, permit, initial)| async move {
+            if !initial && snapshots.changed().await.is_err() {
                 return None;
             }
-            if bytes.len() >= total {
-                return String::from_utf8(bytes[..total].to_vec()).ok();
+            let snapshot = snapshots.borrow_and_update().clone();
+            Some((
+                Event::new().json_data(&snapshot),
+                (snapshots, permit, false),
+            ))
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+enum DispatchError {
+    Invalid,
+    Rejected(String),
+    Unavailable,
+    Timeout,
+}
+
+impl DispatchError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Invalid => "Invalid URL or playback action",
+            Self::Rejected(message) => message,
+            Self::Unavailable => "Launcher unavailable",
+            Self::Timeout => "The launcher did not confirm the command",
+        }
+    }
+
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::Rejected(message) if message == "Playback is already active" => {
+                StatusCode::CONFLICT
             }
+            Self::Rejected(_) => StatusCode::BAD_GATEWAY,
+            Self::Unavailable | Self::Timeout => StatusCode::SERVICE_UNAVAILABLE,
         }
-        if bytes.len() >= 8192 {
-            return None;
-        }
-        let mut buffer = [0; 1024];
-        let size = stream.read(&mut buffer).ok()?;
-        if size == 0 {
-            return None;
-        }
-        bytes.extend_from_slice(&buffer[..size]);
     }
 }
-fn control(body: &str) -> Option<Action> {
-    let value = body.split('&').find_map(|f| f.strip_prefix("action="))?;
-    Some(match percent_decode(value)?.as_str() {
+
+async fn dispatch(cx: &Cx, command: Option<Command>) -> std::result::Result<(), DispatchError> {
+    let command = command.ok_or(DispatchError::Invalid)?;
+    let state = context::<WebState>(cx);
+    let (reply, result) = oneshot::channel();
+    state
+        .requests
+        .try_send(Request { command, reply })
+        .map_err(|_| DispatchError::Unavailable)?;
+    state.ctx.request_repaint();
+    tokio::time::timeout(Duration::from_secs(2), result)
+        .await
+        .map_err(|_| DispatchError::Timeout)?
+        .map_err(|_| DispatchError::Unavailable)?
+        .map_err(DispatchError::Rejected)
+}
+
+fn play_command(url: String) -> Option<Command> {
+    (url.starts_with("http://") || url.starts_with("https://")).then_some(Command::Play(url))
+}
+
+fn action_command(action: &str) -> Option<Command> {
+    Some(Command::Action(match action {
         "pause" => Action::PlayPause,
         "stop" => Action::Stop,
         "seek_back" => Action::Seek(-10),
@@ -155,111 +272,51 @@ fn control(body: &str) -> Option<Action> {
         "volume_up" => Action::Volume(5),
         "mute" => Action::Mute,
         _ => return None,
-    })
+    }))
 }
-fn handle(
-    stream: &mut TcpStream,
-    requests: &Sender<Request>,
-    ctx: &egui::Context,
-    status: &Mutex<Status>,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let Some(request) = read_request(stream) else {
-        respond(
-            stream,
-            "400 Bad Request",
-            "text/plain",
-            "Invalid or oversized request\n",
-        );
-        return;
-    };
-    let Some((header, body)) = request.split_once("\r\n\r\n") else {
-        return;
-    };
-    let parts: Vec<_> = header
-        .lines()
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .collect();
-    if parts.len() != 3 {
-        respond(stream, "400 Bad Request", "text/plain", "Bad request\n");
-        return;
-    }
-    match (parts[0], parts[1]) {
-        ("GET", "/") => {
-            respond(stream, "200 OK", "text/html; charset=utf-8", PAGE);
-            return;
+
+type LegacyResponse = (StatusCode, topcoat::router::HeaderMap, String);
+
+async fn legacy_reply(cx: &Cx, command: Option<Command>) -> Result<LegacyResponse> {
+    let mut headers = topcoat::router::HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    match dispatch(cx, command).await {
+        Ok(()) => {
+            headers.insert(header::LOCATION, "/".parse().unwrap());
+            Ok((StatusCode::SEE_OTHER, headers, String::new()))
         }
-        ("GET", "/status") => {
-            respond(
-                stream,
-                "200 OK",
-                "application/json",
-                &status.lock().unwrap().json(),
-            );
-            return;
-        }
-        _ => {}
-    }
-    let command = match (parts[0], parts[1]) {
-        ("POST", "/play") => form_url(body).map(Command::Play),
-        ("POST", "/control") => control(body).map(Command::Action),
-        _ => {
-            respond(stream, "404 Not Found", "text/plain", "Not found\n");
-            return;
-        }
-    };
-    let Some(command) = command else {
-        respond(
-            stream,
-            "400 Bad Request",
-            "text/plain",
-            "Invalid URL or playback action\n",
-        );
-        return;
-    };
-    let (reply, result) = mpsc::channel();
-    if requests.send(Request { command, reply }).is_err() {
-        respond(
-            stream,
-            "503 Service Unavailable",
-            "text/plain",
-            "Launcher unavailable\n",
-        );
-        return;
-    }
-    ctx.request_repaint();
-    match result.recv_timeout(Duration::from_secs(2)) {
-        Ok(Ok(())) => redirect(stream),
-        Ok(Err(error)) => respond(
-            stream,
-            if error == "Playback is already active" {
-                "409 Conflict"
-            } else {
-                "502 Bad Gateway"
-            },
-            "text/plain; charset=utf-8",
-            &format!("{error}\n"),
-        ),
-        Err(_) => respond(
-            stream,
-            "503 Service Unavailable",
-            "text/plain",
-            "Launcher unavailable\n",
-        ),
+        Err(DispatchError::Timeout) => Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            "Launcher unavailable\n".into(),
+        )),
+        Err(error) => Ok((error.status(), headers, format!("{}\n", error.message()))),
     }
 }
 
-fn form_url(body: &str) -> Option<String> {
-    let encoded = body
-        .split('&')
-        .find_map(|field| field.strip_prefix("url="))?;
-    let decoded = percent_decode(encoded)?;
-    (decoded.starts_with("http://") || decoded.starts_with("https://")).then_some(decoded)
+#[route(POST "/play")]
+async fn legacy_play(cx: &Cx, body: request::Bytes) -> Result<LegacyResponse> {
+    let command = std::str::from_utf8(&body)
+        .ok()
+        .and_then(|body| form_field(body, "url="))
+        .and_then(play_command);
+    legacy_reply(cx, command).await
 }
 
+#[route(POST "/control")]
+async fn legacy_control(cx: &Cx, body: request::Bytes) -> Result<LegacyResponse> {
+    let value = std::str::from_utf8(&body)
+        .ok()
+        .and_then(|body| form_field(body, "action="));
+    legacy_reply(cx, value.as_deref().and_then(action_command)).await
+}
+
+fn form_field(body: &str, prefix: &str) -> Option<String> {
+    percent_decode(
+        body.split('&')
+            .find_map(|field| field.strip_prefix(prefix))?,
+    )
+}
 fn percent_decode(value: &str) -> Option<String> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -280,106 +337,233 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-}
-
-fn redirect(stream: &mut TcpStream) {
-    let _ = write!(
-        stream,
-        "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-}
-
-const PAGE: &str = r#"<!doctype html>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Media Launcher</title>
-<style>
-body{font-family:system-ui,sans-serif;margin:24px;background:#111;color:#eee}
-main{max-width:480px;margin:auto} form{display:grid;gap:12px}
-input,button{box-sizing:border-box;font:inherit;padding:14px;border-radius:6px}
-input{width:100%;border:1px solid #555;background:#222;color:#fff}
-button{border:1px solid #555;background:#222;color:#fff;cursor:pointer}
-button:disabled{opacity:.4} #controls{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-#url-field{display:flex;gap:6px} #url-field input{min-width:0}
-#clear-url{flex:0 0 44px;padding:0;font-size:22px}
-</style>
-<main><h1>Media Launcher</h1><p id="status">Connecting…</p>
-<form method="post" action="/play" id="play">
-<div id="url-field">
-<input type="url" name="url" aria-label="Media URL" placeholder="Paste a URL" inputmode="url" autocomplete="off" required>
-<button type="button" id="clear-url" aria-label="Clear URL" title="Clear URL" hidden>×</button>
-</div>
-<button type="submit">Play URL</button></form>
-<p id="message" role="status"></p>
-<div id="controls">
-<button data-action="pause">Play / pause</button><button data-action="stop">Stop</button>
-<button data-action="seek_back">−10 seconds</button><button data-action="seek_forward">+10 seconds</button>
-<button data-action="volume_down">Volume −</button><button data-action="volume_up">Volume +</button>
-<button data-action="mute">Mute / unmute</button></div></main>
-<script>
-const status=document.querySelector('#status'), message=document.querySelector('#message');
-const buttons=[...document.querySelectorAll('[data-action]')];
-const url=document.querySelector('input[name="url"]');
-function replaceUrl(text){url.value=text.trim();message.textContent=''}
-url.addEventListener('paste',event=>{
- const text=event.clipboardData?.getData('text/plain');
- if(!text)return;
- event.preventDefault();
- replaceUrl(text);
-});
-const clearUrl=document.querySelector('#clear-url');
-clearUrl.addEventListener('click',()=>{replaceUrl('');url.focus()});
-clearUrl.hidden=false;
-function time(v){if(v===null)return 'Live';return Math.floor(v/60)+':'+String(Math.floor(v%60)).padStart(2,'0')}
-async function refresh(){try{const r=await fetch('/status');if(!r.ok)throw Error('Disconnected');
- const s=await r.json();status.textContent=s.error?'Playback error — see TV':!s.active?'Ready for media':!s.embedded?'Playing in external mpv':s.loading?'Loading…':(s.paused?'Paused':'Playing')+' · '+time(s.position)+' / '+time(s.duration)+' · Volume '+Math.round(s.volume)+(s.muted?' (muted)':'');
- buttons.forEach(b=>b.disabled=!s.active||!s.embedded);
-}catch(e){status.textContent='Launcher unavailable';buttons.forEach(b=>b.disabled=true)}}
-async function send(path,body){message.textContent='';try{const r=await fetch(path,{method:'POST',body});
- if(!r.ok)throw Error(await r.text()); await refresh();}catch(e){message.textContent=e.message}}
-document.querySelector('#play').addEventListener('submit',e=>{e.preventDefault();send('/play',new URLSearchParams(new FormData(e.target)))});
-buttons.forEach(b=>b.addEventListener('click',()=>send('/control',new URLSearchParams({action:b.dataset.action}))));
-refresh();setInterval(refresh,1000);
-</script>
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn controls_are_whitelisted_and_urls_remain_literal() {
-        assert_eq!(control("action=seek_back"), Some(Action::Seek(-10)));
-        assert_eq!(control("action=quit"), None);
-        assert_eq!(
-            form_url("url=https%3A%2F%2Fexample.com%2Fx%3Fa%3D1%26b%3D2"),
-            Some("https://example.com/x?a=1&b=2".into())
-        );
-    }
-    #[test]
-    fn fragmented_requests_are_read_completely_and_lengths_are_bounded() {
-        struct Fragmented(std::io::Cursor<Vec<u8>>);
-        impl Read for Fragmented {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                self.0.read(&mut buffer[..1])
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener as TestListener, TcpStream},
+        thread,
+        time::Instant,
+    };
+
+    fn endpoint(server: &Server) -> std::result::Result<SocketAddr, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = server.endpoint() {
+                return result;
             }
+            assert!(Instant::now() < deadline, "web server did not start");
+            thread::sleep(Duration::from_millis(5));
         }
-        let request = "POST /control HTTP/1.1\r\nContent-Length: 12\r\n\r\naction=pause";
-        assert_eq!(
-            read_request(&mut Fragmented(std::io::Cursor::new(
-                request.as_bytes().to_vec()
-            ))),
-            Some(request.into())
+    }
+
+    fn connect(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> TcpStream {
+        let mut socket = TcpStream::connect(addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+        socket
+    }
+
+    fn request(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &str) -> String {
+        let mut response = String::new();
+        connect(addr, method, path, headers, body)
+            .read_to_string(&mut response)
+            .unwrap();
+        response
+    }
+
+    fn procedure(addr: SocketAddr, path: &str, body: &str) -> String {
+        request(
+            addr,
+            "POST",
+            path,
+            &format!("Origin: http://{addr}\r\nContent-Type: application/json\r\n"),
+            body,
+        )
+    }
+
+    fn snapshot(reader: &mut BufReader<TcpStream>) -> serde_json::Value {
+        let mut line = String::new();
+        loop {
+            assert!(reader.read_line(&mut line).unwrap() > 0, "SSE stream ended");
+            if let Some(data) = line.strip_prefix("data:") {
+                return serde_json::from_str(data).unwrap();
+            }
+            line.clear();
+        }
+    }
+
+    fn next_command(server: &Server) -> Request {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(command) = server.try_recv() {
+                return command;
+            }
+            assert!(Instant::now() < deadline, "command was not dispatched");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn phone_page_procedures_and_legacy_routes_share_the_server() {
+        let server = Server::new("127.0.0.1:0".parse().unwrap(), egui::Context::default());
+        let addr = endpoint(&server).unwrap();
+        let page = request(addr, "GET", "/", "", "");
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert!(page.contains("Media Launcher") && page.contains("/topcoat.js"));
+        for path in ["/topcoat.js", "/phone.js", "/phone.css"] {
+            assert!(request(addr, "GET", path, "", "").starts_with("HTTP/1.1 200"));
+        }
+        let denied = request(
+            addr,
+            "POST",
+            "/remote/control",
+            "Origin: http://example.org\r\nContent-Type: application/json\r\n",
+            r#"["pause"]"#,
         );
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+        let invalid = procedure(addr, "/remote/control", r#"["quit"]"#);
         assert!(
-            read_request(&mut std::io::Cursor::new(
-                b"POST /play HTTP/1.1\r\nContent-Length: 9000\r\n\r\n"
-            ))
-            .is_none()
+            invalid.contains("Invalid URL or playback action"),
+            "{invalid}"
         );
+        let invalid = procedure(addr, "/remote/play", r#"["file:///private"]"#);
+        assert!(
+            invalid.contains("Invalid URL or playback action"),
+            "{invalid}"
+        );
+        let oversized = procedure(
+            addr,
+            "/remote/play",
+            &format!(r#"["{}"]"#, "a".repeat(8192)),
+        );
+        assert!(oversized.starts_with("HTTP/1.1 413"), "{oversized}");
+        assert!(server.try_recv().is_none());
+
+        let response = thread::spawn(move || {
+            procedure(addr, "/remote/play", r#"["https://example.com/?a=1&b=2"]"#)
+        });
+        let incoming = next_command(&server);
+        assert!(
+            matches!(&incoming.command, Command::Play(url) if url == "https://example.com/?a=1&b=2")
+        );
+        incoming
+            .reply
+            .send(Err("Playback is already active".into()))
+            .unwrap();
+        assert!(
+            response
+                .join()
+                .unwrap()
+                .contains("Playback is already active")
+        );
+
+        let response =
+            thread::spawn(move || request(addr, "POST", "/control", "", "action=seek_back"));
+        let incoming = next_command(&server);
+        assert!(matches!(
+            incoming.command,
+            Command::Action(Action::Seek(-10))
+        ));
+        incoming.reply.send(Ok(())).unwrap();
+        let response = response.join().unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 303") && response.contains("location: /"),
+            "{response}"
+        );
+
+        let response = thread::spawn(move || {
+            request(
+                addr,
+                "POST",
+                "/play",
+                "",
+                "url=https%3A%2F%2Fexample.com%2Fx%3Fa%3D1%26b%3D2",
+            )
+        });
+        let incoming = next_command(&server);
+        assert!(
+            matches!(&incoming.command, Command::Play(url) if url == "https://example.com/x?a=1&b=2")
+        );
+        incoming.reply.send(Ok(())).unwrap();
+        assert!(response.join().unwrap().starts_with("HTTP/1.1 303"));
+
+        let response = procedure(addr, "/remote/control", r#"["pause"]"#);
+        assert!(response.contains("did not confirm"), "{response}");
+        assert!(server.try_recv().is_none());
+    }
+
+    #[test]
+    fn live_status_is_bounded_and_reconnects_with_the_latest_snapshot() {
+        let server = Server::new("127.0.0.1:0".parse().unwrap(), egui::Context::default());
+        let addr = endpoint(&server).unwrap();
+        let mut streams = (0..8)
+            .map(|_| {
+                let mut stream = BufReader::new(connect(addr, "GET", "/events", "", ""));
+                assert_eq!(snapshot(&mut stream)["active"], false);
+                stream
+            })
+            .collect::<Vec<_>>();
+        let capped = request(addr, "GET", "/events", "", "");
+        assert!(capped.starts_with("HTTP/1.1 503"), "{capped}");
+
+        let playing = Status {
+            active: true,
+            embedded: true,
+            position: Some(1.25),
+            ..Status::default()
+        };
+        server.publish(playing.clone());
+        for stream in streams.iter_mut().take(2) {
+            assert_eq!(snapshot(stream)["position"], 1.0);
+        }
+        server.publish(Status {
+            position: Some(1.5),
+            ..playing.clone()
+        });
+        server.publish(Status {
+            paused: true,
+            position: Some(1.75),
+            ..playing
+        });
+        for stream in streams.iter_mut().take(2) {
+            assert_eq!(snapshot(stream)["paused"], true);
+        }
+        assert!(request(addr, "GET", "/status", "", "").contains(r#""position":1.75"#));
+        let response = thread::spawn(move || procedure(addr, "/remote/control", r#"["pause"]"#));
+        let incoming = next_command(&server);
+        assert!(matches!(
+            incoming.command,
+            Command::Action(Action::PlayPause)
+        ));
+        incoming.reply.send(Ok(())).unwrap();
+        assert!(response.join().unwrap().starts_with("HTTP/1.1 200"));
+        drop(streams);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut stream = BufReader::new(connect(addr, "GET", "/events", "", ""));
+            let mut response = String::new();
+            stream.read_line(&mut response).unwrap();
+            if response.starts_with("HTTP/1.1 200") {
+                assert_eq!(snapshot(&mut stream)["paused"], true);
+                break;
+            }
+            assert!(Instant::now() < deadline, "SSE capacity was not released");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn bind_failure_is_reported() {
+        let occupied = TestListener::bind("127.0.0.1:0").unwrap();
+        let server = Server::new(occupied.local_addr().unwrap(), egui::Context::default());
+        assert!(endpoint(&server).is_err());
     }
 }
