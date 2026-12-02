@@ -305,10 +305,15 @@ input,button{box-sizing:border-box;font:inherit;padding:14px;border-radius:6px}
 input{width:100%;border:1px solid #555;background:#222;color:#fff}
 button{border:1px solid #555;background:#222;color:#fff;cursor:pointer}
 button:disabled{opacity:.4} #controls{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+#url-field{display:flex;gap:6px} #url-field input{min-width:0}
+#clear-url{flex:0 0 44px;padding:0;font-size:22px}
 </style>
 <main><h1>Media Launcher</h1><p id="status">Connecting…</p>
 <form method="post" action="/play" id="play">
-<input type="url" name="url" placeholder="Paste a URL" inputmode="url" autocomplete="off" required>
+<div id="url-field">
+<input type="url" name="url" aria-label="Media URL" placeholder="Paste a URL" inputmode="url" autocomplete="off" required>
+<button type="button" id="clear-url" aria-label="Clear URL" title="Clear URL" hidden>×</button>
+</div>
 <button type="submit">Play URL</button></form>
 <p id="message" role="status"></p>
 <div id="controls">
@@ -319,6 +324,17 @@ button:disabled{opacity:.4} #controls{display:grid;grid-template-columns:1fr 1fr
 <script>
 const status=document.querySelector('#status'), message=document.querySelector('#message');
 const buttons=[...document.querySelectorAll('[data-action]')];
+const url=document.querySelector('input[name="url"]');
+function replaceUrl(text){url.value=text.trim();message.textContent=''}
+url.addEventListener('paste',event=>{
+ const text=event.clipboardData?.getData('text/plain');
+ if(!text)return;
+ event.preventDefault();
+ replaceUrl(text);
+});
+const clearUrl=document.querySelector('#clear-url');
+clearUrl.addEventListener('click',()=>{replaceUrl('');url.focus()});
+clearUrl.hidden=false;
 function time(v){if(v===null)return 'Live';return Math.floor(v/60)+':'+String(Math.floor(v%60)).padStart(2,'0')}
 async function refresh(){try{const r=await fetch('/status');if(!r.ok)throw Error('Disconnected');
  const s=await r.json();status.textContent=s.error?'Playback error — see TV':!s.active?'Ready for media':!s.embedded?'Playing in external mpv':s.loading?'Loading…':(s.paused?'Paused':'Playing')+' · '+time(s.position)+' / '+time(s.duration)+' · Volume '+Math.round(s.volume)+(s.muted?' (muted)':'');
