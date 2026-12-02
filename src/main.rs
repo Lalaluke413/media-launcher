@@ -617,13 +617,13 @@ impl eframe::App for App {
                         if path.as_os_str().is_empty() {
                             ".".to_owned()
                         } else {
-                            path.to_string_lossy().into_owned()
+                            format!("{}/", path.display())
                         }
                     })
                     .unwrap_or_default();
                 let entry = self.browser.selected_entry();
                 let name = entry
-                    .map(|entry| entry.name.to_string_lossy().into_owned())
+                    .map(|entry| entry.display_name().into_owned())
                     .unwrap_or_default();
                 let size = entry
                     .and_then(|entry| entry.size_bytes)
