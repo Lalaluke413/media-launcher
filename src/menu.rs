@@ -285,7 +285,7 @@ impl App {
             Panel::Rebind(_) => vec![],
         };
         if show_phone && self.phone.multiple() {
-            rows.push("Next phone address".into());
+            rows.push("Next IP address".into());
         }
         if !matches!(panel, Panel::Rebind(_)) {
             self.menu_selected = self.menu_selected.min(rows.len().saturating_sub(1));
