@@ -3,9 +3,16 @@
 A controller-operated media application for local videos and phone-submitted
 URLs, designed for Steam couch setups on Windows and Linux. Video plays inside
 the application through libmpv. A separate-window mpv backend remains available.
-Initial Windows bundling/installer and Arch packaging definitions are available
-in [packaging/windows](packaging/windows/README.md) and
-[packaging/arch](packaging/arch/README.md). Windows packaging awaits native testing.
+Native packaging is available for [Arch Linux (AUR)](packaging/arch/README.md),
+[Windows](packaging/windows/README.md), and [NixOS](packaging/nix/README.md).
+The NixOS and Windows packages await target-machine acceptance testing.
+
+## Install on NixOS
+
+On x86_64 NixOS with flakes enabled, run from a checkout with
+`nix run . -- --root "$HOME/Videos"`, or install with `nix profile install .`.
+See the [NixOS packaging guide](packaging/nix/README.md) for GitHub flake commands,
+declarative installation, and Steam setup.
 
 ## Build and run
 
@@ -205,8 +212,7 @@ Windows, Steam/controller acceptance, hardware decoding, and Linux Wayland
 behavior still require target-machine testing.
 
 The [original v0.1 spec](docs/media-launcher-spec.md) records the historical
-single-machine design. Its Nix packaging and machine-specific paths no longer
-apply to the current project.
+single-machine design.
 
 Playback controls and the mouse cursor hide after three seconds without input while video is playing.
 Move the mouse or press a keyboard/controller button to reveal them. Controls
