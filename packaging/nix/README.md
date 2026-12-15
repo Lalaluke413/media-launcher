@@ -81,10 +81,10 @@ nix build -L
 nix develop --command rustc --version
 ```
 
-Review and commit the generated `flake.lock`. The intended input is
-`nixos-unstable`, whose default Rust is 1.99 at the time of static review.
-Verify the actual compiler after updating. Cargo's lockfile supplies the crate
-versions and checksums. The package version comes from `Cargo.toml`.
+Review and commit the updated `flake.lock`. It pins `nixos-unstable`.
+Verify that the compiler still meets the minimum in `Cargo.toml` after
+updating. Cargo's lockfile supplies the crate versions and checksums. The
+package version comes from `Cargo.toml`.
 
 `pkg-config` discovers libudev for gilrs at build time. The package adds
 `mpv-unwrapped`'s library output, GLVND, Wayland, libxkbcommon, and the
@@ -99,14 +99,17 @@ per-user configuration and runtime state locations.
 
 ## NixOS acceptance test
 
+The locked package passed its build, tests, profile installation, and
+embedded and external playback smoke tests on Arch using an isolated Nix
+store. The GUI smoke test used Xvfb and Nix Mesa software rendering.
+Use the steps below to verify native graphics, controller input, and Steam
+on NixOS.
+
 ### A. Build and launch
 
-Nix was unavailable on the Arch implementation machine. This stage is the
-first Nix evaluation, build, and runtime check.
-
-The implementation branch is `packaging/nixos`. It starts locally on the
-Arch laptop. To transfer the branch before it is published, run this there
-and copy the bundle to the NixOS desktop.
+The implementation branch is `packaging/nixos`. To transfer it before it
+is published, create a bundle on the Arch laptop and copy it to the NixOS
+desktop.
 
 ```sh
 git bundle create /tmp/media-launcher-nixos.bundle packaging/nixos
@@ -123,14 +126,7 @@ git switch packaging/nixos
 
 If the branch has been published, use
 `git clone --branch packaging/nixos https://github.com/Lalaluke413/media-launcher.git`
-instead. Generate and commit the lockfile if it is missing. Committing it
-lets Git-backed flake inputs read it on the next step.
-
-```sh
-nix flake lock
-git add flake.lock
-git commit -m "Lock nixpkgs for Media Launcher"
-```
+instead. Use the committed `flake.lock` for the acceptance build.
 
 ```sh
 nix flake show
