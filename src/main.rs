@@ -153,7 +153,7 @@ impl App {
             input: Input::new(Instant::now()),
             pads: Gamepads::new(cc.egui_ctx.clone()),
             ensure_visible: true,
-            browser_view: browser_ui::BrowserView::default(),
+            browser_view: browser_ui::BrowserView::new(cc.gl.as_deref()),
             header: header::WipeStream::default(),
             web: web::Server::new(settings.config.listen, cc.egui_ctx.clone()),
             settings,
@@ -450,11 +450,14 @@ fn elapsed(seconds: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 impl eframe::App for App {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.browser_view.compositor.release(gl);
+        }
         self.player.close();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         while let Some(request) = self.web.try_recv() {
             let result = match request.command {
                 web::Command::Play(url) => self.play_url(&url, ctx),
@@ -493,6 +496,9 @@ impl eframe::App for App {
         }
         if self.player.active() || self.panel.is_some() {
             let now = ctx.input(|i| i.time);
+            if let Some(gl) = frame.gl() {
+                self.browser_view.compositor.release(gl);
+            }
             self.browser_view.advance(now);
             self.header.advance(now);
         }

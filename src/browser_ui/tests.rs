@@ -45,7 +45,7 @@ fn hit_testing_tracks_both_cameras_during_navigation() {
     assert_eq!(frame(&mut browser, 0.1, Some(false)), Some(1));
     assert!(view.camera.active(0.1));
     assert!(view.columns[&child].motion.camera.active(0.1));
-    assert!(!view.columns.values().any(|v| v.roles.active()));
+    assert!(!view.history.active());
     assert_eq!(browser.selected_entry().unwrap().name, "4.mp4");
 }
 
@@ -114,7 +114,7 @@ fn navigation_uses_logical_scroll_targets_and_preserves_wheel_offset() {
     let v = &view.columns[&root];
     assert_eq!(v.frame.cursor, Some(3.0 * ROW_HEIGHT));
     assert!(view.active(1.05));
-    assert!(!v.roles.active());
+    assert!(!view.history.active());
     browser.refresh();
     draw(&mut browser, &mut view, 1.2, true);
     assert!(!view.active(1.2));
@@ -148,22 +148,34 @@ fn departures_overlap_and_reentry_reuses_only_matching_path() {
     browser.navigate(a.clone());
     browser.navigate(child.clone());
     draw(&mut browser, &mut view, 0.0, true);
-    assert!(!view.columns.values().any(|v| v.roles.active()));
+    assert!(!view.history.active());
     browser.back();
     draw(&mut browser, &mut view, 1.0, true);
-    assert!(!view.columns[&root].roles.active());
+    assert!(view.history.states().all(|nav| nav.path[0] == root));
     browser.back();
     browser.navigate(b.clone());
     draw(&mut browser, &mut view, 1.025, true);
     assert_eq!(view.columns.len(), 4);
-    assert_eq!(view.columns[&child].roles.current(), ColumnRole::Absent);
-    assert_eq!(view.columns[&a].roles.current(), ColumnRole::Absent);
-    assert_eq!(view.columns[&b].roles.weights(1.025).absent, 1.0);
+    assert_eq!(view.history.states().count(), 3);
+    assert_eq!(view.history.current().unwrap().path.last(), Some(&b));
+    assert!(
+        view.history
+            .weighted(1.025)
+            .iter()
+            .all(|(nav, _)| !nav.path.contains(&b))
+    );
     browser.back();
     browser.navigate(a.clone());
     draw(&mut browser, &mut view, 1.1, true);
-    assert_eq!(view.columns[&a].roles.weights(1.1).absent, 0.5);
-    assert_eq!(view.columns[&b].roles.current(), ColumnRole::Absent);
+    let weights = view.history.weighted(1.1);
+    let weight_a: f64 = weights
+        .iter()
+        .filter(|(nav, _)| nav.path.contains(&a))
+        .map(|(_, w)| w)
+        .sum();
+    assert!((weight_a - 0.5).abs() < 1e-12);
+    assert_eq!(view.history.current().unwrap().path.last(), Some(&a));
+    assert!(view.columns.contains_key(&b));
     draw(&mut browser, &mut view, 1.26, false);
     assert_eq!(view.columns.len(), 2);
     assert!(!view.active(1.26));
@@ -244,7 +256,7 @@ fn only_live_rows_receive_clicks_while_previous_rows_are_visible() {
     assert_eq!(frame(&mut browser, 1.02, Some((84.0, false))), None);
     frame(&mut browser, 1.03, Some((32.0, true)));
     assert_eq!(frame(&mut browser, 1.04, Some((32.0, false))), Some(0));
-    assert!(view.columns.values().any(|v| v.roles.active()));
+    assert!(view.history.active());
 }
 
 #[test]
@@ -276,20 +288,20 @@ fn departing_child_does_not_hold_camera_target_during_resize() {
     render(&mut browser, &mut view, 0.0, 350.0);
     render(&mut browser, &mut view, 0.3, 350.0);
     assert!(view.camera.at(0.3) < 0.0);
-    assert!(!view.columns.values().any(|v| v.roles.active()));
+    assert!(!view.history.active());
     browser.back();
     render(&mut browser, &mut view, 0.4, 350.0);
     assert_eq!(view.camera.target, 0.0);
-    assert!(view.columns.values().any(|v| v.roles.active()));
+    assert!(view.history.active());
     assert_eq!(browser.columns.len(), 1);
     render(&mut browser, &mut view, 0.56, 350.0);
-    assert!(!view.columns.values().any(|v| v.roles.active()));
+    assert!(!view.history.active());
     assert_ne!(view.camera.at(0.56), 0.0);
     render(&mut browser, &mut view, 0.57, 120.0);
-    assert!(!view.columns.values().any(|v| v.roles.active()));
+    assert!(!view.history.active());
     render(&mut browser, &mut view, 0.7, 900.0);
     assert_eq!(view.camera.at(0.7), 0.0);
-    assert!(!view.columns.values().any(|v| v.roles.active()));
+    assert!(!view.history.active());
 }
 
 #[test]
@@ -333,47 +345,62 @@ fn rendering_measures_once_and_keeps_selection_geometry_stable() {
 }
 
 #[test]
-fn translucent_cursor_and_label_share_the_active_destination_width() {
-    let frame = ColumnFrame {
-        rect: Rect::from_min_size(egui::Pos2::ZERO, vec2(680.0, 180.0)),
-        depth: 0,
-        scroll: 0.0,
-        cursor: Some(26.0),
-        first: 0,
-        labels: vec!["First".into(), "Second".into()],
-    };
+fn shared_positions_use_distinct_widths_clips_and_overflow_masks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("child");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::write(
+        root.join("Long filename for narrow ancestor.mkv"),
+        b"",
+    )
+    .unwrap();
+    let mut browser = Browser::new(Some(root.clone()));
+    let mut view = BrowserView::default();
+    draw(&mut browser, &mut view, 0.0, true);
+    browser.navigate(child);
+    draw(&mut browser, &mut view, 1.0, true);
+    browser.back();
+    draw(&mut browser, &mut view, 1.05, true);
+    browser.select(1);
+    draw(&mut browser, &mut view, 1.06, true);
+    draw(&mut browser, &mut view, 1.11, true);
+    let layers = view.history.weighted(1.11);
+    assert_eq!(layers.len(), 2);
+    assert_eq!(view.columns.len(), 2);
     let ctx = egui::Context::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        paint_column(
-            &ctx.layer_painter(egui::LayerId::background()),
-            &frame,
-            RoleWeights {
-                active: 0.5,
-                ancestor: 0.0,
-                absent: 0.5,
-            },
-            egui::Vec2::ZERO,
-            frame.rect,
-        );
-    });
-    let mut fills = vec![];
-    let mut labels = 0;
-    for shape in output.shapes {
-        match shape.shape {
-            egui::Shape::Rect(r) => fills.push((r.rect, r.fill)),
-            egui::Shape::Text(t) => {
-                assert_eq!(t.fallback_color, Color32::from_white_alpha(128));
-                assert_eq!(shape.clip_rect.width(), 680.0 - 2.0 * COLUMN_PADDING_X);
-                labels += 1;
-            }
-            _ => {}
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let visible = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 260.0));
+        for (nav, _) in &layers {
+            let active = nav.path.len() == 1;
+            let width = if active { 900.0 } else { 240.0 };
+            let shapes = view.render(&painter, nav, visible);
+            let egui::Shape::Rect(bar) = &shapes[0].shape else {
+                panic!("missing cursor")
+            };
+            assert_eq!(bar.rect.top(), ROW_HEIGHT * 0.875);
+            assert_eq!(bar.rect.width(), width);
+            assert_eq!(
+                bar.fill,
+                Color32::from_white_alpha(if active { 43 } else { 10 })
+            );
+            assert_eq!(shapes[2].clip_rect.width(), width - 2.0 * COLUMN_PADDING_X);
+            let egui::Shape::Text(text) = &shapes[2].shape else {
+                panic!("missing filename")
+            };
+            assert_eq!(
+                text.galley.rows[0]
+                    .visuals
+                    .mesh
+                    .vertices
+                    .iter()
+                    .any(|v| v.color.a() == 0),
+                !active
+            );
         }
-    }
-    assert_eq!(
-        fills,
-        [(frame.row_rect(26.0), Color32::from_white_alpha(22))]
-    );
-    assert_eq!(labels, 2);
+    });
+    assert_eq!(view.history.states().count(), 3);
 }
 
 #[test]

@@ -1,8 +1,8 @@
-//! Positions retarget from the displayed value. Role changes instead keep
+//! Positions retarget from the displayed value. Traversal changes instead keep
 //! their original timestamps throughout the finite averaging window.
 use std::{collections::VecDeque, time::Duration};
 
-const ROLE_DURATION: Duration = Duration::from_millis(150);
+const TRAVERSAL_DURATION: Duration = Duration::from_millis(150);
 
 pub struct AnimatedPosition {
     from: f32,
@@ -42,93 +42,90 @@ impl AnimatedPosition {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColumnRole {
-    Active,
-    Ancestor,
-    Absent,
-}
+/// Piecewise-constant navigation states. Only structural changes call push.
+/// The oldest retained state covers the window back to its left edge.
+pub struct Traversals<T>(VecDeque<(f64, T)>);
 
-#[derive(Default, Debug, PartialEq)]
-pub struct RoleWeights {
-    pub active: f32,
-    pub ancestor: f32,
-    pub absent: f32,
-}
-
-pub struct RoleHistory(VecDeque<(f64, ColumnRole)>);
-
-impl RoleHistory {
-    pub fn stable(role: ColumnRole) -> Self {
-        Self(VecDeque::from([(f64::NEG_INFINITY, role)]))
+impl<T: PartialEq> Traversals<T> {
+    pub fn new() -> Self {
+        Self(VecDeque::new())
     }
 
-    pub fn current(&self) -> ColumnRole {
-        self.0.back().unwrap().1
+    pub fn current(&self) -> Option<&T> {
+        self.0.back().map(|(_, state)| state)
+    }
+    pub fn current_mut(&mut self) -> Option<&mut T> {
+        self.0.back_mut().map(|(_, state)| state)
     }
 
-    pub fn set(&mut self, role: ColumnRole, now: f64) {
-        if role == self.current() {
-            return;
-        }
-        // Multiple changes at one timestamp leave only the final role.
-        if self.0.back().unwrap().0 == now {
+    pub fn push(&mut self, state: T, now: f64) {
+        if self.0.back().is_some_and(|(start, _)| *start == now) {
             self.0.pop_back();
         }
-        if role != self.current() {
-            self.0.push_back((now, role));
+        if self.current() != Some(&state) {
+            let start = if self.0.is_empty() {
+                f64::NEG_INFINITY
+            } else {
+                now
+            };
+            self.0.push_back((start, state));
         }
     }
 
-    pub fn advance(&mut self, now: f64) {
+    pub fn advance(&mut self, now: f64) -> bool {
+        let before = self.0.len();
         while self
             .0
             .get(1)
-            .is_some_and(|(start, _)| now >= start + ROLE_DURATION.as_secs_f64())
+            .is_some_and(|(start, _)| now >= start + TRAVERSAL_DURATION.as_secs_f64())
         {
             self.0.pop_front();
         }
+        before != self.0.len()
     }
 
     pub fn active(&self) -> bool {
         self.0.len() > 1
     }
 
-    // Each role owns the interval until the next change, clipped to the
-    // preceding 150 ms. The oldest retained role covers the rest.
-    pub fn weights(&self, now: f64) -> RoleWeights {
-        let (mut active, mut ancestor, mut absent) = (0.0, 0.0, 0.0);
+    pub fn states(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().map(|(_, s)| s)
+    }
+
+    pub fn weighted(&self, now: f64) -> Vec<(&T, f64)> {
+        let mut result: Vec<(&T, f64)> = vec![];
         let mut end = 1.0;
-        for (i, &(start, role)) in self.0.iter().enumerate().rev() {
+        for (i, (start, state)) in self.0.iter().enumerate().rev() {
             let begin = if i == 0 {
                 0.0
             } else {
-                (1.0 - (now - start) / ROLE_DURATION.as_secs_f64()).clamp(0.0, 1.0)
+                (1.0 - (now - start) / TRAVERSAL_DURATION.as_secs_f64()).clamp(0.0, 1.0)
             };
             let weight = end - begin;
-            match role {
-                ColumnRole::Active => active += weight,
-                ColumnRole::Ancestor => ancestor += weight,
-                ColumnRole::Absent => absent += weight,
-            }
             end = begin;
+            if weight == 0.0 {
+                continue;
+            }
+            // A -> B -> A can render A once without changing either interval.
+            if let Some((_, w)) = result.iter_mut().find(|(s, _)| *s == state) {
+                *w += weight;
+            } else {
+                result.push((state, weight));
+            }
         }
-        RoleWeights {
-            active: active as f32,
-            ancestor: ancestor as f32,
-            absent: absent as f32,
-        }
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ColumnRole::*, *};
+    use super::*;
 
     #[test]
-    fn overlapping_changes_preserve_both_full_ramps() {
-        let mut h = RoleHistory::stable(Active);
-        h.set(Ancestor, 0.0);
+    fn reversal_preserves_both_complete_intervals() {
+        let mut h = Traversals::new();
+        h.push('A', -1.0);
+        h.push('B', 0.0);
         for (ms, a) in [
             (0.0, 1.0),
             (37.5, 0.75),
@@ -140,51 +137,41 @@ mod tests {
         ] {
             let t = ms / 1000.0;
             if ms == 75.0 {
-                h.set(Active, t);
+                h.push('A', t);
             }
             h.advance(t);
-            assert_eq!(
-                h.weights(t),
-                RoleWeights {
-                    active: a,
-                    ancestor: 1.0 - a,
-                    absent: 0.0
-                }
-            );
+            let weights = h.weighted(t);
+            let weight = |name| {
+                weights
+                    .iter()
+                    .find(|(s, _)| **s == name)
+                    .map_or(0.0, |(_, w)| *w)
+            };
+            assert!((weight('A') - a).abs() < 1e-12);
+            assert!((weight('B') - (1.0 - a)).abs() < 1e-12);
         }
         assert!(!h.active());
+        assert_eq!(h.states().count(), 1);
     }
 
     #[test]
-    fn visibility_and_role_intervals_sum_to_one() {
-        for (from, to) in [
-            (Active, Ancestor),
-            (Ancestor, Active),
-            (Active, Absent),
-            (Absent, Active),
-        ] {
-            let mut h = RoleHistory::stable(from);
-            h.set(to, 1.0);
-            h.set(to, 1.04);
-            let w = h.weights(1.075);
-            assert_eq!(w.active, 0.5);
-            assert_eq!(w.active + w.ancestor + w.absent, 1.0);
-            h.advance(1.15);
-            assert!(!h.active());
-            assert_eq!(h.weights(1.15), RoleHistory::stable(to).weights(1.15));
+    fn simultaneous_and_uneven_changes_partition_the_window() {
+        let mut h = Traversals::new();
+        h.push(0, 0.0);
+        assert_eq!(h.weighted(0.0), [(&0, 1.0)]);
+        h.push(1, 1.0);
+        h.push(2, 1.0);
+        h.push(2, 1.03);
+        assert_eq!(h.states().copied().collect::<Vec<_>>(), [0, 2]);
+        assert!((h.weighted(1.03)[0].1 - 0.2).abs() < 1e-12);
+        h.push(3, 1.04);
+        h.push(4, 1.065);
+        for t in [1.081, 1.127, 1.15, 1.196, 1.217] {
+            h.advance(t);
+            let weights = h.weighted(t);
+            assert!(weights.iter().all(|(_, w)| *w > 0.0));
+            assert!((weights.iter().map(|(_, w)| w).sum::<f64>() - 1.0).abs() < 1e-12);
         }
-        let mut h = RoleHistory::stable(Absent);
-        h.set(Active, 0.0);
-        h.set(Ancestor, 0.09);
-        h.set(Absent, 0.12);
-        for now in [0.131, 0.136, 0.142] {
-            let w = h.weights(now);
-            assert_eq!((w.active, w.ancestor, w.absent), (0.6, 0.2, 0.2));
-        }
-        h.set(Active, 0.15);
-        h.set(Absent, 0.15);
-        h.advance(0.27);
-        assert!(!h.active());
-        assert_eq!(h.weights(0.27).absent, 1.0);
+        assert_eq!(h.weighted(1.217), [(&4, 1.0)]);
     }
 }

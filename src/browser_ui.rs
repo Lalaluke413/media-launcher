@@ -1,6 +1,6 @@
 use crate::browser::{Browser, COLUMN_PADDING_X, Entry, column_width, viewport_offset};
-use crate::temporal::{AnimatedPosition, ColumnRole, RoleHistory, RoleWeights};
-use eframe::egui::{self, Color32, Rect, vec2};
+use crate::temporal::{AnimatedPosition, Traversals};
+use eframe::egui::{self, Color32, Rect, epaint::ClippedShape, vec2};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 const ROW_HEIGHT: f32 = 52.0;
@@ -31,62 +31,80 @@ impl RowMotion {
     }
 }
 
+mod composite;
+
 struct ColumnView {
-    roles: RoleHistory,
     motion: RowMotion,
     entries: Arc<[Entry]>,
     frame: ColumnFrame,
 }
 
-// Current spatial sample, including directories still moving after departure.
+// Sampled once per frame, even when the directory occurs in several layouts.
+#[derive(Default)]
 struct ColumnFrame {
-    rect: Rect,
-    depth: usize,
     scroll: f32,
     cursor: Option<f32>,
     first: usize,
-    labels: Vec<String>,
+    end: usize,
 }
 
-impl ColumnFrame {
-    fn rows(&self) -> impl Iterator<Item = (usize, Rect, &str)> {
-        self.labels.iter().enumerate().map(|(i, label)| {
-            let index = self.first + i;
-            let y = index as f32 * ROW_HEIGHT - self.scroll;
-            (index, self.row_rect(y), label.as_str())
+impl ColumnView {
+    fn sample(&mut self, height: f32, now: f64) {
+        let len = self.entries.len();
+        let scroll = self.motion.camera.at(now).min(max_scroll(len, height));
+        self.frame = ColumnFrame {
+            scroll,
+            cursor: (len > 0).then(|| self.motion.cursor.at(now) - scroll),
+            first: (scroll / ROW_HEIGHT) as usize,
+            end: (((scroll + height) / ROW_HEIGHT).ceil() as usize).min(len),
+        };
+    }
+
+    fn rows(&self, rect: Rect) -> impl Iterator<Item = (usize, Rect)> {
+        (self.frame.first..self.frame.end)
+            .map(move |i| (i, row_rect(rect, i as f32 * ROW_HEIGHT - self.frame.scroll)))
+    }
+}
+
+fn row_rect(rect: Rect, y: f32) -> Rect {
+    Rect::from_min_size(rect.min + vec2(0.0, y), vec2(rect.width(), ROW_HEIGHT))
+}
+
+// Structural data only. The last path element is active. Widths are measured
+// at introduction, so a later rescan cannot rewrite another path's layout.
+#[derive(PartialEq)]
+struct Navigation {
+    path: Vec<PathBuf>,
+    widths: Vec<f32>,
+}
+
+impl Navigation {
+    fn target(&self, width: f32) -> f32 {
+        viewport_offset(&self.widths, width)
+    }
+
+    fn layout(&self, size: egui::Vec2) -> impl Iterator<Item = Rect> + '_ {
+        let right = size.x - self.target(size.x);
+        let mut x = 0.0;
+        self.widths.iter().enumerate().map(move |(i, &measured)| {
+            let width = if i + 1 == self.widths.len() {
+                (right - x).max(0.0)
+            } else {
+                measured
+            };
+            let rect = Rect::from_min_size(egui::pos2(x, 0.0), vec2(width, size.y));
+            x += measured;
+            rect
         })
-    }
-
-    fn row_rect(&self, y: f32) -> Rect {
-        Rect::from_min_size(
-            self.rect.min + vec2(0.0, y),
-            vec2(self.rect.width(), ROW_HEIGHT),
-        )
-    }
-
-    fn update(&mut self, entries: &[Entry], rect: Rect, motion: &RowMotion, now: f64) {
-        self.rect = rect;
-        self.scroll = motion
-            .camera
-            .at(now)
-            .min(max_scroll(entries.len(), rect.height()));
-        self.cursor = (!entries.is_empty()).then(|| motion.cursor.at(now) - self.scroll);
-        let first = (self.scroll / ROW_HEIGHT) as usize;
-        let end = (((self.scroll + rect.height()) / ROW_HEIGHT).ceil() as usize).min(entries.len());
-        if self.first != first || self.labels.len() != end - first {
-            self.first = first;
-            self.labels = entries[first..end]
-                .iter()
-                .map(|e| e.name.to_string_lossy().into_owned())
-                .collect();
-        }
     }
 }
 
 pub struct BrowserView {
     camera: AnimatedPosition,
     columns: BTreeMap<PathBuf, ColumnView>,
-    initialized: bool,
+    history: Traversals<Navigation>,
+    height: f32,
+    pub compositor: composite::Compositor,
 }
 
 impl Default for BrowserView {
@@ -94,67 +112,35 @@ impl Default for BrowserView {
         Self {
             camera: AnimatedPosition::new(0.0, COLUMN_SLIDE_DURATION),
             columns: BTreeMap::new(),
-            initialized: false,
+            history: Traversals::new(),
+            height: 0.0,
+            compositor: Default::default(),
         }
     }
 }
 
 impl BrowserView {
+    pub fn new(gl: Option<&eframe::glow::Context>) -> Self {
+        Self {
+            compositor: composite::Compositor::new(gl),
+            ..Default::default()
+        }
+    }
+
     pub fn advance(&mut self, now: f64) {
-        self.columns.retain(|_, v| {
-            v.roles.advance(now);
-            v.roles.current() != ColumnRole::Absent || v.roles.active()
-        });
+        if self.history.advance(now) {
+            self.prune();
+        }
+    }
+
+    fn prune(&mut self) {
+        self.columns
+            .retain(|path, _| self.history.states().any(|s| s.path.contains(path)));
     }
 
     fn sync(&mut self, browser: &mut Browser, painter: &egui::Painter, now: f64) {
-        for (path, v) in &mut self.columns {
-            if browser
-                .columns
-                .get(v.frame.depth)
-                .is_none_or(|c| &c.directory != path)
-            {
-                v.roles.set(ColumnRole::Absent, now);
-                v.frame.update(&v.entries, v.frame.rect, &v.motion, now);
-            }
-        }
         let font = egui::FontId::proportional(30.0);
-        let count = browser.columns.len();
-        for (depth, column) in browser.columns.iter_mut().enumerate() {
-            let role = if depth + 1 == count {
-                ColumnRole::Active
-            } else {
-                ColumnRole::Ancestor
-            };
-            if !self.columns.contains_key(&column.directory) {
-                let initial = if self.initialized {
-                    ColumnRole::Absent
-                } else {
-                    role
-                };
-                self.columns.insert(
-                    column.directory.clone(),
-                    ColumnView {
-                        roles: RoleHistory::stable(initial),
-                        motion: RowMotion::new(0.0, 0.0),
-                        entries: column.entries.clone(),
-                        frame: ColumnFrame {
-                            rect: Rect::NOTHING,
-                            depth,
-                            scroll: 0.0,
-                            cursor: None,
-                            first: 0,
-                            labels: Vec::new(),
-                        },
-                    },
-                );
-            }
-            let v = self.columns.get_mut(&column.directory).unwrap();
-            if !Arc::ptr_eq(&v.entries, &column.entries) {
-                v.entries = column.entries.clone();
-                v.frame.labels.clear();
-            }
-            v.roles.set(role, now);
+        for column in &mut browser.columns {
             if column.width_pending {
                 column.width = column_width(&column.entries, |name| {
                     painter
@@ -165,18 +151,102 @@ impl BrowserView {
                 column.width_pending = false;
             }
         }
-        self.initialized = true;
+        if let Some(state) = self.history.current_mut()
+            && state
+                .path
+                .iter()
+                .eq(browser.columns.iter().map(|c| &c.directory))
+        {
+            for (width, column) in state.widths.iter_mut().zip(&browser.columns) {
+                *width = column.width;
+            }
+        } else {
+            self.history.push(
+                Navigation {
+                    path: browser
+                        .columns
+                        .iter()
+                        .map(|c| c.directory.clone())
+                        .collect(),
+                    widths: browser.columns.iter().map(|c| c.width).collect(),
+                },
+                now,
+            );
+            self.prune();
+        }
     }
 
     fn active(&self, now: f64) -> bool {
         self.camera.active(now)
-            || self
-                .columns
-                .values()
-                .any(|v| v.roles.active() || v.motion.active(now))
+            || self.history.active()
+            || self.columns.values().any(|v| v.motion.active(now))
+    }
+
+    fn render(
+        &self,
+        painter: &egui::Painter,
+        nav: &Navigation,
+        visible: Rect,
+    ) -> Vec<ClippedShape> {
+        let mut shapes = vec![];
+        for (i, (path, rect)) in nav.path.iter().zip(nav.layout(visible.size())).enumerate() {
+            if !rect.intersects(visible) {
+                continue;
+            }
+            let v = &self.columns[path];
+            let active = i + 1 == nav.path.len();
+            let mut fill = |bounds: Rect, color| {
+                shapes.push(ClippedShape {
+                    clip_rect: rect,
+                    shape: egui::Shape::rect_filled(bounds, 0.0, color),
+                })
+            };
+            if i > 0 {
+                fill(
+                    Rect::from_min_size(rect.min, vec2(1.0, rect.height())),
+                    Color32::from_gray(70),
+                );
+            }
+            if let Some(y) = v.frame.cursor {
+                fill(
+                    row_rect(rect, y),
+                    Color32::from_white_alpha(if active { 43 } else { 10 }),
+                );
+            }
+            let color = if active {
+                Color32::WHITE
+            } else {
+                Color32::from_gray(135)
+            };
+            for (index, row) in v.rows(rect) {
+                let bounds = row.shrink2(vec2(COLUMN_PADDING_X, 0.0));
+                let clip = bounds.intersect(rect);
+                if !clip.is_positive() || !clip.intersects(visible) {
+                    continue;
+                }
+                let label = v.entries[index].name.to_string_lossy().into_owned();
+                let mut galley =
+                    painter.layout_no_wrap(label, egui::FontId::proportional(30.0), color);
+                if galley.size().x > bounds.width() {
+                    for row in &mut Arc::make_mut(&mut galley).rows {
+                        for vertex in &mut Arc::make_mut(&mut row.row).visuals.mesh.vertices {
+                            let distance = bounds.width() - row.pos.x - vertex.pos.x;
+                            vertex.color = vertex.color.gamma_multiply(
+                                (distance / LABEL_FADE_WIDTH.min(bounds.width())).clamp(0.0, 1.0),
+                            );
+                        }
+                    }
+                }
+                let pos = egui::pos2(bounds.left(), bounds.center().y - galley.size().y * 0.5);
+                shapes.push(ClippedShape {
+                    clip_rect: clip,
+                    shape: egui::Shape::galley(pos, galley, color),
+                });
+            }
+        }
+        shapes
     }
 }
-
 fn max_scroll(count: usize, height: f32) -> f32 {
     (count as f32 * ROW_HEIGHT - height).max(0.0)
 }
@@ -214,138 +284,96 @@ pub fn show(
         return None;
     }
     view.sync(browser, ui.painter(), now);
-    let widths: Vec<_> = browser.columns.iter().map(|c| c.width).collect();
-    let target = viewport_offset(&widths, viewport.width());
-    view.camera.retarget(target, now);
+    let live = view.history.current().unwrap();
+    view.camera.retarget(live.target(viewport.width()), now);
     let scale = ui.ctx().pixels_per_point();
     let camera = (view.camera.at(now) * scale).round() / scale;
     let offset = viewport.min.to_vec2() + vec2(camera, 0.0);
+    let resized = view.height != viewport.height();
+    view.height = viewport.height();
     let count = browser.columns.len();
-    let mut x = 0.0;
-    let mut clicked = None;
-    for (depth, column) in browser.columns.iter_mut().enumerate() {
-        let current = depth + 1 == count;
-        let v = view.columns.get_mut(&column.directory).unwrap();
-        let width = if current {
-            (viewport.width() - target - x).max(0.0)
-        } else {
-            column.width
-        };
-        let rect = Rect::from_min_size(egui::pos2(x, 0.0), vec2(width, viewport.height()));
-        x += column.width;
-        let clip = rect.translate(offset).intersect(viewport);
+    let mut active_rect = None;
+    for (i, (column, rect)) in browser
+        .columns
+        .iter_mut()
+        .zip(live.layout(viewport.size()))
+        .enumerate()
+    {
         let top = column.view.selected as f32 * ROW_HEIGHT;
         let len = column.entries.len();
-        let resized = v.frame.rect.height() != rect.height();
-        let moved = v.motion.cursor.target != top;
+        let previous = view.columns.get(&column.directory);
         let mut scroll = column.view.scroll;
-        if current && (ensure_visible || resized || moved) {
-            scroll = scroll_target(scroll, column.view.selected, len, rect.height(), scrolloff);
+        if i + 1 == count {
+            active_rect = Some(rect);
+            let moved = previous.is_none_or(|v| v.motion.cursor.target != top);
+            if ensure_visible || resized || moved {
+                scroll = scroll_target(scroll, column.view.selected, len, rect.height(), scrolloff);
+            }
+            let clip = rect.translate(offset).intersect(viewport);
+            if clip.is_positive() && ui.rect_contains_pointer(clip) {
+                scroll -= ui.input(|i| i.smooth_scroll_delta.y);
+            }
         }
-        if current && clip.is_positive() && ui.rect_contains_pointer(clip) {
-            scroll -= ui.input(|i| i.smooth_scroll_delta.y);
-        }
-        column.view.scroll = scroll.clamp(0.0, max_scroll(len, rect.height()));
-
-        if v.frame.cursor.is_none() || len == 0 {
-            v.motion = RowMotion::new(top, column.view.scroll);
+        let scroll = scroll.clamp(0.0, max_scroll(len, rect.height()));
+        column.view.scroll = scroll;
+        if let Some(v) = view.columns.get_mut(&column.directory) {
+            if v.entries.is_empty() || len == 0 {
+                v.motion = RowMotion::new(top, scroll);
+            } else {
+                v.motion.update(top, scroll, now);
+            }
+            v.entries.clone_from(&column.entries);
         } else {
-            v.motion.update(top, column.view.scroll, now);
+            view.columns.insert(
+                column.directory.clone(),
+                ColumnView {
+                    motion: RowMotion::new(top, scroll),
+                    entries: column.entries.clone(),
+                    frame: ColumnFrame::default(),
+                },
+            );
         }
-        v.frame.update(&v.entries, rect, &v.motion, now);
-        if current && clip.is_positive() {
-            let id = ui.id().with(&column.directory);
-            for (row, bounds, _) in v.frame.rows() {
-                let hit = bounds.translate(offset).intersect(clip);
-                if hit.is_positive()
-                    && ui
-                        .interact(hit, id.with(row), egui::Sense::click())
-                        .clicked_by(egui::PointerButton::Primary)
-                {
-                    clicked = Some(row);
-                }
+    }
+    for v in view.columns.values_mut() {
+        v.sample(viewport.height(), now);
+    }
+    let mut clicked = None;
+    if let (Some(path), Some(rect)) = (live.path.last(), active_rect) {
+        let id = ui.id().with(path);
+        for (row, bounds) in view.columns[path].rows(rect) {
+            let hit = bounds.intersect(rect).translate(offset).intersect(viewport);
+            if hit.is_positive()
+                && ui
+                    .interact(hit, id.with(row), egui::Sense::click())
+                    .clicked_by(egui::PointerButton::Primary)
+            {
+                clicked = Some(row);
             }
         }
     }
-    // Departures in path order, then the live hierarchy. Only current
-    // geometry participates in input and determines the camera target.
-    let outgoing = view
-        .columns
-        .values()
-        .filter(|v| v.roles.current() == ColumnRole::Absent);
-    let live = browser
-        .columns
-        .iter()
-        .map(|column| &view.columns[&column.directory]);
-    for v in outgoing.chain(live) {
-        paint_column(
-            ui.painter(),
-            &v.frame,
-            v.roles.weights(now),
-            offset,
-            viewport,
-        );
+
+    let visible = viewport.translate(-offset);
+    if view.history.active() && view.compositor.available() {
+        let layers = view
+            .history
+            .weighted(now)
+            .into_iter()
+            .map(|(nav, weight)| (view.render(ui.painter(), nav, visible), weight as f32))
+            .collect();
+        view.compositor.paint(ui, viewport, camera, layers);
+    } else {
+        let painter = ui.painter().with_clip_rect(viewport);
+        for mut s in view.render(&painter, live, visible) {
+            s.shape.translate(offset);
+            painter
+                .with_clip_rect(s.clip_rect.translate(offset))
+                .add(s.shape);
+        }
     }
     if view.active(now) {
         ui.ctx().request_repaint();
     }
     clicked
-}
-
-fn paint_column(
-    painter: &egui::Painter,
-    frame: &ColumnFrame,
-    weights: RoleWeights,
-    offset: egui::Vec2,
-    viewport: Rect,
-) {
-    let rect = frame.rect.translate(offset);
-    let clip = viewport.intersect(rect);
-    let visibility = (weights.active + weights.ancestor).min(1.0);
-    if !clip.is_positive() || visibility <= 0.0 {
-        return;
-    }
-    let painter = painter.with_clip_rect(clip);
-    if frame.depth > 0 {
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, vec2(1.0, rect.height())),
-            0.0,
-            Color32::from_gray(70).gamma_multiply(visibility),
-        );
-    }
-    if let Some(y) = frame.cursor {
-        let alpha = (43.0 * weights.active + 10.0 * weights.ancestor).round() as u8;
-        painter.rect_filled(
-            frame.row_rect(y).translate(offset),
-            0.0,
-            Color32::from_white_alpha(alpha),
-        );
-    }
-    // egui's premultiplied sRGBA. The weighted RGB already includes visibility.
-    let gray = (255.0 * weights.active + 135.0 * weights.ancestor).round() as u8;
-    let color =
-        Color32::from_rgba_premultiplied(gray, gray, gray, (255.0 * visibility).round() as u8);
-    for (_, row, label) in frame.rows() {
-        let bounds = row.translate(offset).shrink2(vec2(COLUMN_PADDING_X, 0.0));
-        let text_clip = clip.intersect(bounds);
-        if !text_clip.is_positive() {
-            continue;
-        }
-        let mut galley =
-            painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(30.0), color);
-        if galley.size().x > bounds.width() {
-            for row in &mut Arc::make_mut(&mut galley).rows {
-                for v in &mut Arc::make_mut(&mut row.row).visuals.mesh.vertices {
-                    let distance = bounds.width() - row.pos.x - v.pos.x;
-                    v.color = v.color.gamma_multiply(
-                        (distance / LABEL_FADE_WIDTH.min(bounds.width())).clamp(0.0, 1.0),
-                    );
-                }
-            }
-        }
-        let pos = egui::pos2(bounds.left(), bounds.center().y - galley.size().y * 0.5);
-        painter.with_clip_rect(text_clip).galley(pos, galley, color);
-    }
 }
 
 #[cfg(test)]
