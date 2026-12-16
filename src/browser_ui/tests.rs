@@ -350,11 +350,7 @@ fn shared_positions_use_distinct_widths_clips_and_overflow_masks() {
     let root = temp.path().canonicalize().unwrap();
     let child = root.join("child");
     std::fs::create_dir(&child).unwrap();
-    std::fs::write(
-        root.join("Long filename for narrow ancestor.mkv"),
-        b"",
-    )
-    .unwrap();
+    std::fs::write(root.join("Long filename for narrow ancestor.mkv"), b"").unwrap();
     let mut browser = Browser::new(Some(root.clone()));
     let mut view = BrowserView::default();
     draw(&mut browser, &mut view, 0.0, true);
@@ -443,4 +439,122 @@ fn departure_and_reentry_keep_motion_and_rows_outside_the_original_slice() {
         12.0 * ROW_HEIGHT - ROW_HEIGHT
     );
     assert_eq!(browser.selected_entry().unwrap().name, "12.mp4");
+}
+
+mod pixels;
+
+#[test]
+fn scrolling_and_retargeting_during_traversal_sample_each_directory_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("child");
+    std::fs::create_dir(&child).unwrap();
+    for i in 0..15 {
+        std::fs::create_dir(child.join(format!("{i:02}"))).unwrap();
+    }
+    let mut browser = Browser::new(Some(root));
+    let mut view = BrowserView::default();
+    draw(&mut browser, &mut view, 0.0, true);
+    browser.navigate(child.clone());
+    browser.select(3);
+    draw(&mut browser, &mut view, 1.0, true);
+    browser.select(4);
+    draw(&mut browser, &mut view, 1.01, true);
+    browser.select(5);
+    draw(&mut browser, &mut view, 1.03, true);
+    assert_eq!(view.history.states().count(), 2);
+    browser.navigate(child.join("05"));
+    draw(&mut browser, &mut view, 1.045, true);
+    draw(&mut browser, &mut view, 1.07, false);
+    let column = &view.columns[&child];
+    assert!(column.motion.active(1.07));
+    let scroll = column.motion.camera.at(1.07);
+    assert!(scroll > ROW_HEIGHT && scroll < 2.0 * ROW_HEIGHT);
+    let paths = view.history.weighted(1.07);
+    assert_eq!(paths.len(), 3);
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        for (path, _) in paths.iter().filter(|(p, _)| p.path.contains(&child)) {
+            let shapes = view.render(
+                &painter,
+                path,
+                Rect::from_min_size(egui::Pos2::ZERO, vec2(884.0, 260.0)),
+            );
+            let mut child_bars = vec![];
+            let mut child_labels = vec![];
+            for shape in shapes {
+                match shape.shape {
+                    egui::Shape::Rect(r) if r.rect.left() == 240.0 && r.rect.width() > 1.0 => {
+                        child_bars.push(r.rect.top())
+                    }
+                    egui::Shape::Text(t) if t.pos.x == 240.0 + COLUMN_PADDING_X => {
+                        child_labels.push(t)
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(child_bars.len(), 1);
+            assert!((child_bars[0] - 3.0 * ROW_HEIGHT).abs() < 0.001);
+            assert_eq!(child_labels.len(), 6);
+            let first = &child_labels[0];
+            assert_eq!(first.galley.text(), "01/");
+            assert!(
+                (first.pos.y + first.galley.size().y * 0.5 - (1.5 * ROW_HEIGHT - scroll)).abs()
+                    < 0.001
+            );
+        }
+    });
+    browser.back();
+    browser.select(4);
+    draw(&mut browser, &mut view, 1.08, true);
+    let moving = &view.columns[&child].motion;
+    assert!(moving.active(1.08));
+    assert_eq!(moving.cursor.target, 4.0 * ROW_HEIGHT);
+    assert_eq!(view.history.weighted(1.08).len(), 3);
+    draw(&mut browser, &mut view, 1.24, false);
+    assert!(!view.history.active());
+    assert!(view.camera.active(1.24));
+    assert!(!view.active(1.29));
+    assert_eq!(view.columns.len(), 2);
+}
+
+#[test]
+fn resizing_and_scale_changes_reflow_all_paths_without_restarting_traversal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("child");
+    std::fs::create_dir(&child).unwrap();
+    let mut browser = Browser::new(Some(root.clone()));
+    let mut view = BrowserView::default();
+    draw(&mut browser, &mut view, 0.0, true);
+    browser.navigate(child);
+    draw(&mut browser, &mut view, 1.0, true);
+    let ctx = egui::Context::default();
+    let mut input = egui::RawInput {
+        time: Some(1.075),
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 216.0))),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(1.5);
+    let _ = ctx.run(input, |ctx| {
+        assert_eq!(ctx.pixels_per_point(), 1.5);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            show(ui, &mut browser, &mut view, false, 1);
+            let size = ui.available_rect_before_wrap().size();
+            let states = view.history.weighted(1.075);
+            assert_eq!(states.len(), 2);
+            for (path, weight) in states {
+                assert!((weight - 0.5).abs() < 1e-12);
+                assert_eq!(path.layout(size).last().unwrap().width(), size.x);
+            }
+        });
+    });
+    draw(&mut browser, &mut view, 1.15, false);
+    assert!(!view.history.active());
+    assert_eq!(view.columns.len(), 2);
 }
