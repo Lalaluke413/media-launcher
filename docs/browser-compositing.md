@@ -12,41 +12,47 @@ presentation at each pixel, so a blank region exposes the background. Each activ
 edge gets a two-point foreground bar after the strips are painted. Rendering
 `Content` alone gives the immediate presentation.
 
-## Directory
+## Directory coordinates and movement
 
-Browser layout computes column positions from zero and sizes the current column
-against the destination viewport. The moving camera affects visibility, final
-placement and live hit testing. It never changes the samples. Translation snaps
-to physical pixels to preserve glyph sharpness.
+The transparent directory surface consists of egui drawing commands. Each
+column's x origin is the sum of its preceding measured widths. Rows and the
+single selection cursor share column-local content coordinates, with a row
+height of 52 egui points. The vertical camera subtracts its position from both
+before column clipping. The horizontal camera translates the directory within
+the screen viewport. Hit testing uses these same positions for live active rows.
 
-The renderer emits transparent drawing commands into sparse 512 × 256 physical
-pixel tiles. Each tile has its own history, including the empty list for
-transparent space. A tile's weight for each distinct interval is its duration
-within the trailing 150 ms divided by 150 ms. The initial sample covers all
-earlier time. Equal consecutive commands do not start a new interval. Repeated
-states within a tile share storage and their weights add. Changing viewport
-size or scale starts a fresh directory history. Scrolling horizontally preserves
-history even for uncached tiles.
+Keyboard and controller selection update immediately. The next scroll target
+starts from the previous target and moves only far enough to restore the
+[configured margin](configuration.md#settings), subject to content bounds.
+The wheel adjusts that target independently. Each column remembers its target.
 
-The Glow callback rasterizes each distinct visible tile state with ordinary
-source-over into transparent RGBA8, using egui's glyph atlas coverage. Overflow
-attenuates both RGB and alpha. The shader converts straight sRGB to linear RGB
-and premultiplies again before adding weighted samples into RGBA16F. Empty
-samples contribute zero without renormalizing the remaining weights. The result
-is converted back to premultiplied sRGB and composited once. A single full-weight
-state takes a direct path. Within-state painting and final source-over follow
-egui's gamma-space convention. Only the temporal average is linear-light.
-RGBA8 quantization and half-float accumulation limit numerical precision.
+Cursor and vertical camera positions use the same timestamp and 100 ms cubic
+ease-out. Equal movement cancels on screen. A changed target starts from the
+current interpolated position. An unchanged target keeps its original timing.
+The horizontal camera uses the same interpolation with a 200 ms duration.
 
-The texture cache and spare pool together hold at most 128 RGBA8 tiles (64 MiB).
-One extra RGBA8 scratch tile and one RGBA16F sum tile take 1.5 MiB. Uncached
-states can be rendered again from their commands without changing the average.
-The browser releases GL resources while hidden by playback or panels and on
-shutdown. The callback relies on egui_glow's post-callback state restoration
-and restores draw framebuffer, texture and array-buffer bindings explicitly.
+## Column appearance
 
-The shader path targets desktop OpenGL 3.1+ or GLES 3 with a float or half-float
-color buffer extension. Older contexts draw the current tile commands directly
-through egui without directory temporal blending. The header and camera still
-animate. Run the opt-in native pixel check with
-`cargo test --locked --bin media-launcher glow_linear -- --ignored`.
+Each directory path has a chronological history of active, ancestor and absent
+roles. A role's weight is the fraction of the preceding 150 ms spent in that
+role. Startup roles extend indefinitely into the past. Changes retain their
+original times even during rapid reversals. Selection, scroll, geometry and
+content changes never add role intervals.
+
+Each visible label is drawn once per column. Active and ancestor weights scale
+the respective foreground and highlight colors in egui's premultiplied sRGBA
+space. Absence contributes transparent black. Separators use the combined
+visible weight. Overflow attenuates glyph vertices over the final 48 points,
+independently of the background. A cursor fill is drawn behind the labels.
+
+The browser view keeps the visible label slice and current geometry for each
+column. A removed directory retains its last displayed slice, cursor and
+vertical offset in directory coordinates. It travels with the horizontal camera
+and has no input or layout role. Re-entry reuses the same path's history.
+Expired absent columns are discarded.
+
+Departures paint in directory path order, then live columns paint from root
+to active. Overlaps use ordinary source-over blending, giving live content
+visual priority. Text from distinct directories may briefly overlap during a
+fade. This approximates a crossfade at intersecting primitives. No historical
+pixel buffers, custom shaders or browser-specific GL resources are required.
