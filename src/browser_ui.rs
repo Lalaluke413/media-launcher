@@ -1,4 +1,4 @@
-use crate::browser::{Browser, COLUMN_PADDING_X, Column, column_width, viewport_offset};
+use crate::browser::{Browser, COLUMN_PADDING_X, Entry, column_width, viewport_offset};
 use crate::temporal::{AnimatedPosition, ColumnRole, RoleHistory, RoleWeights};
 use eframe::egui::{self, Color32, Rect, vec2};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
@@ -34,11 +34,11 @@ impl RowMotion {
 struct ColumnView {
     roles: RoleHistory,
     motion: RowMotion,
+    entries: Arc<[Entry]>,
     frame: ColumnFrame,
 }
 
-// One visible slice per directory. On departure this freezes in local
-// coordinates until the final non-absent interval expires.
+// Current spatial sample, including directories still moving after departure.
 struct ColumnFrame {
     rect: Rect,
     depth: usize,
@@ -64,19 +64,18 @@ impl ColumnFrame {
         )
     }
 
-    fn update(&mut self, column: &Column, rect: Rect, motion: &RowMotion, now: f64) {
+    fn update(&mut self, entries: &[Entry], rect: Rect, motion: &RowMotion, now: f64) {
         self.rect = rect;
         self.scroll = motion
             .camera
             .at(now)
-            .min(max_scroll(column.entries.len(), rect.height()));
-        self.cursor = (!column.entries.is_empty()).then(|| motion.cursor.at(now) - self.scroll);
+            .min(max_scroll(entries.len(), rect.height()));
+        self.cursor = (!entries.is_empty()).then(|| motion.cursor.at(now) - self.scroll);
         let first = (self.scroll / ROW_HEIGHT) as usize;
-        let end = (((self.scroll + rect.height()) / ROW_HEIGHT).ceil() as usize)
-            .min(column.entries.len());
+        let end = (((self.scroll + rect.height()) / ROW_HEIGHT).ceil() as usize).min(entries.len());
         if self.first != first || self.labels.len() != end - first {
             self.first = first;
-            self.labels = column.entries[first..end]
+            self.labels = entries[first..end]
                 .iter()
                 .map(|e| e.name.to_string_lossy().into_owned())
                 .collect();
@@ -116,6 +115,7 @@ impl BrowserView {
                 .is_none_or(|c| &c.directory != path)
             {
                 v.roles.set(ColumnRole::Absent, now);
+                v.frame.update(&v.entries, v.frame.rect, &v.motion, now);
             }
         }
         let font = egui::FontId::proportional(30.0);
@@ -137,6 +137,7 @@ impl BrowserView {
                     ColumnView {
                         roles: RoleHistory::stable(initial),
                         motion: RowMotion::new(0.0, 0.0),
+                        entries: column.entries.clone(),
                         frame: ColumnFrame {
                             rect: Rect::NOTHING,
                             depth,
@@ -149,8 +150,9 @@ impl BrowserView {
                 );
             }
             let v = self.columns.get_mut(&column.directory).unwrap();
-            if v.roles.current() == ColumnRole::Absent {
-                v.frame.cursor = None;
+            if !Arc::ptr_eq(&v.entries, &column.entries) {
+                v.entries = column.entries.clone();
+                v.frame.labels.clear();
             }
             v.roles.set(role, now);
             if column.width_pending {
@@ -161,8 +163,6 @@ impl BrowserView {
                         .x
                 });
                 column.width_pending = false;
-                // Scanning or refreshing invalidates labels even at the same indices.
-                v.frame.labels.clear();
             }
         }
         self.initialized = true;
@@ -170,10 +170,10 @@ impl BrowserView {
 
     fn active(&self, now: f64) -> bool {
         self.camera.active(now)
-            || self.columns.values().any(|v| {
-                v.roles.active()
-                    || (v.roles.current() != ColumnRole::Absent && v.motion.active(now))
-            })
+            || self
+                .columns
+                .values()
+                .any(|v| v.roles.active() || v.motion.active(now))
     }
 }
 
@@ -252,7 +252,7 @@ pub fn show(
         } else {
             v.motion.update(top, column.view.scroll, now);
         }
-        v.frame.update(column, rect, &v.motion, now);
+        v.frame.update(&v.entries, rect, &v.motion, now);
         if current && clip.is_positive() {
             let id = ui.id().with(&column.directory);
             for (row, bounds, _) in v.frame.rows() {

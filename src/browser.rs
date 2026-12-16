@@ -3,6 +3,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Clone, Debug)]
@@ -139,7 +140,8 @@ pub fn viewport_offset(widths: &[f32], viewport: f32) -> f32 {
 
 pub struct Column {
     pub directory: PathBuf,
-    pub entries: Vec<Entry>,
+    /// Immutable scan results can outlive a column without copying its entries.
+    pub entries: Arc<[Entry]>,
     pub view: View,
     pub width: f32,
     pub width_pending: bool,
@@ -184,7 +186,7 @@ impl Browser {
                     self.root = Some(root.clone());
                     self.columns.push(Column {
                         directory: root,
-                        entries: vec![],
+                        entries: Arc::default(),
                         view: View::default(),
                         width: MIN_COLUMN_WIDTH,
                         width_pending: true,
@@ -211,12 +213,12 @@ impl Browser {
                     .unwrap_or(column.view.selected)
                     .min(entries.len().saturating_sub(1));
                 column.view.path = entries.get(column.view.selected).map(|e| e.path.clone());
-                column.entries = entries;
+                column.entries = entries.into();
                 column.width_pending = true;
                 self.error = None;
             }
             Err(e) => {
-                column.entries.clear();
+                column.entries = Arc::default();
                 column.view.path = None;
                 column.width_pending = true;
                 self.error = Some(e);
@@ -244,7 +246,7 @@ impl Browser {
         self.columns.push(Column {
             view: self.history.get(&directory).cloned().unwrap_or_default(),
             directory,
-            entries: vec![],
+            entries: Arc::default(),
             width: MIN_COLUMN_WIDTH,
             width_pending: true,
         });

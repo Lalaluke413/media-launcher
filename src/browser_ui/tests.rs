@@ -375,3 +375,45 @@ fn translucent_cursor_and_label_share_the_active_destination_width() {
     );
     assert_eq!(labels, 2);
 }
+
+#[test]
+fn departure_and_reentry_keep_motion_and_rows_outside_the_original_slice() {
+    let temp = tempfile::tempdir().unwrap();
+    let child = temp.path().canonicalize().unwrap().join("child");
+    std::fs::create_dir(&child).unwrap();
+    for i in 0..30 {
+        std::fs::write(child.join(format!("{i:02}.mp4")), b"").unwrap();
+    }
+    let mut browser = Browser::new(Some(temp.path().into()));
+    browser.navigate(child.clone());
+    let mut view = BrowserView::default();
+    draw(&mut browser, &mut view, 0.0, true);
+    browser.select(20);
+    draw(&mut browser, &mut view, 1.0, true);
+    browser.back();
+    draw(&mut browser, &mut view, 1.025, true);
+    let departing = &view.columns[&child];
+    assert!(departing.frame.first > 5);
+    assert!(departing.motion.active(1.025));
+    let expected = (
+        departing.motion.cursor.at(1.05),
+        departing.motion.camera.at(1.05),
+    );
+    browser.navigate(child.clone());
+    browser.select(12);
+    draw(&mut browser, &mut view, 1.05, true);
+    let returning = &view.columns[&child];
+    assert_eq!(
+        (
+            returning.motion.cursor.at(1.05),
+            returning.motion.camera.at(1.05)
+        ),
+        expected
+    );
+    assert_eq!(returning.motion.cursor.target, 12.0 * ROW_HEIGHT);
+    assert_eq!(
+        returning.motion.camera.target,
+        12.0 * ROW_HEIGHT - ROW_HEIGHT
+    );
+    assert_eq!(browser.selected_entry().unwrap().name, "12.mp4");
+}
