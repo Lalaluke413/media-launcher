@@ -103,6 +103,7 @@ pub struct View {
 pub const DIRECTORY_NAME_FIT_RATIO: f32 = 0.80;
 pub const MIN_COLUMN_WIDTH: f32 = 240.0;
 pub const MAX_COLUMN_WIDTH: f32 = 480.0;
+const MIN_ACTIVE_COLUMN_WIDTH: f32 = 480.0;
 pub const COLUMN_PADDING_X: f32 = 18.0;
 
 pub fn column_width(entries: &[Entry], mut measure: impl FnMut(&str) -> f32) -> f32 {
@@ -121,16 +122,19 @@ pub fn column_width(entries: &[Entry], mut measure: impl FnMut(&str) -> f32) -> 
 
 /// Camera targets always coincide with a column boundary, including narrow viewports.
 pub fn viewport_offset(widths: &[f32], viewport: f32) -> f32 {
-    let mut remaining: f32 = widths.iter().sum();
-    let mut hidden = 0.0;
-    for width in widths.iter().take(widths.len().saturating_sub(1)) {
-        if remaining <= viewport {
-            break;
+    let Some((_, ancestors)) = widths.split_last() else {
+        return 0.0;
+    };
+    // Fit the longest suffix of whole ancestors after reserving the active
+    // viewport. The active directory's measured width is only for later use.
+    let mut available = (viewport - MIN_ACTIVE_COLUMN_WIDTH).max(0.0);
+    for (i, &width) in ancestors.iter().enumerate().rev() {
+        if width > available {
+            return -ancestors[..=i].iter().sum::<f32>();
         }
-        remaining -= width;
-        hidden += width;
+        available -= width;
     }
-    -hidden
+    0.0
 }
 
 pub struct Column {
@@ -315,13 +319,26 @@ mod tests {
     #[test]
     fn viewport_targets_whole_column_boundaries() {
         let widths = [240.0, 310.0, 400.0, 260.0];
-        assert_eq!(viewport_offset(&widths, 1300.0), 0.0);
-        assert_eq!(viewport_offset(&widths, 1000.0), -240.0);
-        assert_eq!(viewport_offset(&widths, 700.0), -550.0);
-        assert_eq!(viewport_offset(&widths, 100.0), -950.0);
-        assert_eq!(viewport_offset(&widths[..3], 700.0), -550.0);
-        assert_eq!(viewport_offset(&widths[..2], 700.0), 0.0);
+        assert_eq!(viewport_offset(&widths, 1430.0), 0.0);
+        assert_eq!(viewport_offset(&widths, 1300.0), -240.0);
+        assert_eq!(viewport_offset(&widths, 1000.0), -550.0);
+        assert_eq!(viewport_offset(&widths, 880.0), -550.0);
+        for viewport in [879.0, 700.0, 480.0, 100.0, 0.0] {
+            assert_eq!(viewport_offset(&widths, viewport), -950.0);
+        }
+        assert_eq!(viewport_offset(&widths[..3], 1000.0), -240.0);
+        assert_eq!(viewport_offset(&widths[..2], 1000.0), 0.0);
+        assert_eq!(viewport_offset(&widths[..1], 120.0), 0.0);
         assert_eq!(viewport_offset(&[], 700.0), 0.0);
+    }
+    #[test]
+    fn active_width_reservation_is_independent_of_measurement() {
+        for active in [240.0, 300.0, 480.0] {
+            let offset = viewport_offset(&[300.0, 300.0, 300.0, active], 1280.0);
+            assert_eq!(offset, -300.0);
+            assert_eq!(1280.0 - offset - 900.0, 680.0);
+        }
+        assert_eq!(viewport_offset(&[240.0; 101], 1200.0), -97.0 * 240.0);
     }
     #[test]
     fn columns_scan_on_focus_and_retain_ancestors() {

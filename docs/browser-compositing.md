@@ -31,6 +31,13 @@ ease-out. Equal movement cancels on screen. A changed target starts from the
 current interpolated position. An unchanged target keeps its original timing.
 The horizontal camera uses the same interpolation with a 200 ms duration.
 
+The destination viewport reserves 480 egui points for the active column, or
+the entire viewport if narrower. It fits the longest suffix of whole ancestors
+in the remaining space. The active column fills all leftover space, using the
+destination rather than the moving camera position. Only directory names
+determine cached ancestor widths. For three 300-point ancestors at a width of
+1280 points, the first scrolls out and the active column gets 680 points.
+
 ## Column appearance
 
 Each directory path has a chronological history of active, ancestor and absent

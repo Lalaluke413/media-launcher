@@ -331,3 +331,47 @@ fn rendering_measures_once_and_keeps_selection_geometry_stable() {
     render(&mut browser);
     assert_eq!(browser.columns[0].width, width);
 }
+
+#[test]
+fn translucent_cursor_and_label_share_the_active_destination_width() {
+    let frame = ColumnFrame {
+        rect: Rect::from_min_size(egui::Pos2::ZERO, vec2(680.0, 180.0)),
+        depth: 0,
+        scroll: 0.0,
+        cursor: Some(26.0),
+        first: 0,
+        labels: vec!["First".into(), "Second".into()],
+    };
+    let ctx = egui::Context::default();
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        paint_column(
+            &ctx.layer_painter(egui::LayerId::background()),
+            &frame,
+            RoleWeights {
+                active: 0.5,
+                ancestor: 0.0,
+                absent: 0.5,
+            },
+            egui::Vec2::ZERO,
+            frame.rect,
+        );
+    });
+    let mut fills = vec![];
+    let mut labels = 0;
+    for shape in output.shapes {
+        match shape.shape {
+            egui::Shape::Rect(r) => fills.push((r.rect, r.fill)),
+            egui::Shape::Text(t) => {
+                assert_eq!(t.fallback_color, Color32::from_white_alpha(128));
+                assert_eq!(shape.clip_rect.width(), 680.0 - 2.0 * COLUMN_PADDING_X);
+                labels += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        fills,
+        [(frame.row_rect(26.0), Color32::from_white_alpha(22))]
+    );
+    assert_eq!(labels, 2);
+}
