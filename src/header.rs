@@ -57,6 +57,10 @@ impl WipeStream {
             };
             self.entries.push_back((start, content));
         }
+        self.advance(now);
+    }
+
+    pub fn advance(&mut self, now: f64) {
         while self
             .entries
             .get(1)

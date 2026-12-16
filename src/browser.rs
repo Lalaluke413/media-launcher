@@ -246,14 +246,13 @@ impl Browser {
         });
         self.refresh();
     }
-    pub fn back(&mut self) -> Option<Column> {
+    pub fn back(&mut self) {
         if self.columns.len() <= 1 {
-            return None;
+            return;
         }
         let c = self.columns.pop().unwrap();
-        self.history.insert(c.directory.clone(), c.view.clone());
+        self.history.insert(c.directory, c.view);
         self.refresh();
-        Some(c)
     }
     pub fn media_path(&self, entry: &Entry) -> Result<PathBuf, String> {
         let path = entry

@@ -4,6 +4,8 @@ mod header;
 mod input;
 mod menu;
 mod phone;
+mod surface;
+mod temporal;
 mod web;
 
 use eframe::egui;
@@ -152,7 +154,7 @@ impl App {
             input: Input::new(Instant::now()),
             pads: Gamepads::new(cc.egui_ctx.clone()),
             ensure_visible: true,
-            browser_view: browser_ui::BrowserView::default(),
+            browser_view: browser_ui::BrowserView::new(cc.gl.as_deref()),
             header: header::WipeStream::default(),
             web: web::Server::new(settings.config.listen, cc.egui_ctx.clone()),
             settings,
@@ -249,9 +251,7 @@ impl App {
             | Action::Volume(_)
             | Action::Mute => {}
             Action::Back | Action::Left => {
-                if let Some(column) = self.browser.back() {
-                    self.browser_view.leave(column, ctx.input(|i| i.time));
-                }
+                self.browser.back();
                 self.ensure_visible = true;
             }
             Action::Refresh => {
@@ -277,8 +277,7 @@ impl App {
                     return;
                 };
                 if entry.directory {
-                    self.browser.navigate(entry.path.clone());
-                    self.browser_view.enter(entry.path, ctx.input(|i| i.time));
+                    self.browser.navigate(entry.path);
                     ctx.request_repaint();
                     self.ensure_visible = true;
                 } else if action == Action::Confirm {
@@ -452,11 +451,14 @@ fn elapsed(seconds: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 impl eframe::App for App {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.browser_view.surface.release_gpu(gl);
+        }
         self.player.close();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         while let Some(request) = self.web.try_recv() {
             let result = match request.command {
                 web::Command::Play(url) => self.play_url(&url, ctx),
@@ -492,6 +494,13 @@ impl eframe::App for App {
             }
             self.input.block();
             self.ensure_visible = true;
+        }
+        if (self.player.active() || self.panel.is_some())
+            && let Some(gl) = frame.gl()
+        {
+            self.browser_view.surface.release_gpu(gl);
+            self.browser_view.surface.advance(ctx.input(|i| i.time));
+            self.header.advance(ctx.input(|i| i.time));
         }
         let status = self.player.status();
         if self.player.active()
@@ -611,10 +620,17 @@ impl eframe::App for App {
             return;
         }
         self.phone.refresh(self.web.endpoint());
+        let background = ctx.style().visuals.panel_fill;
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(
+            ctx.viewport_rect(),
+            0.0,
+            background,
+        );
         ctx.request_repaint_after(Duration::from_secs(10));
         const HEADER_HEIGHT: f32 = 260.0;
         const HEADER_QR_SIZE: f32 = 200.0;
         egui::TopBottomPanel::top("header")
+            .frame(egui::Frame::side_top_panel(&ctx.style()).fill(egui::Color32::TRANSPARENT))
             .exact_height(HEADER_HEIGHT)
             .show(ctx, |ui| {
                 let relative_directory = self
@@ -661,25 +677,27 @@ impl eframe::App for App {
                     },
                 );
             });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(error) = &self.pads.state.lock().unwrap().error {
-                ui.colored_label(egui::Color32::YELLOW, error);
-            }
-            if let Some(error) = &self.browser.error {
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
-            }
-            let clicked = browser_ui::show(
-                ui,
-                &mut self.browser,
-                &mut self.browser_view,
-                self.ensure_visible,
-            );
-            self.ensure_visible = false;
-            if let Some(index) = clicked {
-                self.browser.select(index);
-                self.action(Action::Confirm, ctx);
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).fill(egui::Color32::TRANSPARENT))
+            .show(ctx, |ui| {
+                if let Some(error) = &self.pads.state.lock().unwrap().error {
+                    ui.colored_label(egui::Color32::YELLOW, error);
+                }
+                if let Some(error) = &self.browser.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+                let clicked = browser_ui::show(
+                    ui,
+                    &mut self.browser,
+                    &mut self.browser_view,
+                    self.ensure_visible,
+                );
+                self.ensure_visible = false;
+                if let Some(index) = clicked {
+                    self.browser.select(index);
+                    self.action(Action::Confirm, ctx);
+                }
+            });
     }
 }
 
