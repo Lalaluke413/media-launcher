@@ -1,7 +1,8 @@
-use eframe::egui;
-use std::time::Duration;
+use eframe::egui::{self, Rect, pos2, vec2};
+use std::{collections::VecDeque, time::Duration};
 
 const WIPE_DURATION: Duration = Duration::from_millis(200);
+const EDGE_WIDTH: f32 = 2.0;
 
 #[derive(Default, PartialEq)]
 pub struct Content {
@@ -10,72 +11,115 @@ pub struct Content {
     pub size: String,
 }
 
-#[derive(Default)]
-pub struct Header {
-    current: Option<Content>,
-    previous: Option<(Content, f64)>,
+// Transparent vector surface. Layout always uses the full content width, even
+// when only a narrow strip will be composited. No historical widgets or IDs.
+impl Content {
+    fn render(&self, ui: &egui::Ui, width: f32) -> Vec<egui::Shape> {
+        let mut y = 0.0;
+        let color = ui.visuals().text_color();
+        [
+            (&self.directory, 26.0, false),
+            (&self.name, 36.0, true),
+            (&self.size, 26.0, false),
+        ]
+        .into_iter()
+        .map(|(text, size, wrap)| {
+            let mut job = egui::text::LayoutJob::simple(
+                text.clone(),
+                egui::FontId::proportional(size),
+                color,
+                width,
+            );
+            if !wrap {
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            }
+            let galley = ui.painter().layout_job(job);
+            let origin = pos2(0.0, y);
+            y += galley.size().y + ui.spacing().item_spacing.y;
+            egui::Shape::galley(origin, galley, color)
+        })
+        .collect()
+    }
 }
 
-impl Header {
-    fn update(&mut self, content: Content, now: f64) -> f32 {
-        if self
-            .previous
-            .as_ref()
-            .is_some_and(|(_, start)| now >= start + WIPE_DURATION.as_secs_f64())
+#[derive(Default)]
+pub struct WipeStream {
+    entries: VecDeque<(f64, Content)>,
+}
+
+impl WipeStream {
+    fn update(&mut self, content: Content, now: f64) {
+        if self.entries.back().is_none_or(|(_, last)| last != &content) {
+            let start = if self.entries.is_empty() {
+                f64::NEG_INFINITY
+            } else {
+                now
+            };
+            self.entries.push_back((start, content));
+        }
+        while self
+            .entries
+            .get(1)
+            .is_some_and(|(start, _)| now >= start + WIPE_DURATION.as_secs_f64())
         {
-            self.previous = None;
+            self.entries.pop_front();
+            self.entries[0].0 = f64::NEG_INFINITY;
         }
-        if self.current.as_ref() != Some(&content) {
-            let old = self.current.replace(content);
-            // Retarget the revealed side in place. Restarting the sweep would
-            // expose stale text again during key repeat or a metadata update.
-            if self.previous.is_none() {
-                self.previous = old.map(|old| (old, now));
-            }
-        }
-        self.previous.as_ref().map_or(1.0, |(_, start)| {
-            ((now - start) / WIPE_DURATION.as_secs_f64()).clamp(0.0, 1.0) as f32
+    }
+
+    // Adjacent, exclusive strips implement replacement including transparent pixels.
+    fn strips(
+        &self,
+        now: f64,
+        width: f32,
+    ) -> impl Iterator<Item = (&Content, std::ops::Range<f32>)> {
+        let mut right = width;
+        self.entries.iter().rev().map(move |(start, content)| {
+            let progress = ((now - start) / WIPE_DURATION.as_secs_f64()).clamp(0.0, 1.0);
+            let left = width * (1.0 - progress) as f32;
+            let strip = left..right;
+            right = left;
+            (content, strip)
         })
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, content: Content) {
-        let progress = self.update(content, ui.input(|i| i.time));
+        let now = ui.input(|i| i.time);
+        self.update(content, now);
         let rect = ui.available_rect_before_wrap();
-        let (left, right) = clips(rect, progress);
-        if let Some((old, _)) = &self.previous {
-            ui.ctx().request_repaint();
-            let mut outgoing = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("previous")
-                    .max_rect(rect)
-                    .disabled(),
-            );
-            outgoing.set_opacity(ui.opacity());
-            paint(&mut outgoing, old, left);
+        if !rect.is_positive() {
+            return;
         }
-        paint(ui, self.current.as_ref().unwrap(), right);
+        let painter = ui.painter().with_clip_rect(rect);
+        for (entry, strip) in self.strips(now, rect.width()) {
+            if strip.is_empty() {
+                continue;
+            }
+            let clip = Rect::from_x_y_ranges(strip.start..=strip.end, 0.0..=rect.height())
+                .translate(rect.min.to_vec2());
+            let layer = painter.with_clip_rect(clip);
+            for mut shape in entry.render(ui, rect.width()) {
+                shape.translate(rect.min.to_vec2());
+                layer.add(shape);
+            }
+        }
+        if self.entries.len() > 1 {
+            ui.ctx().request_repaint();
+            for (_, strip) in self.strips(now, rect.width()).take(self.entries.len() - 1) {
+                let center = pos2(rect.left() + strip.start, rect.center().y);
+                painter.rect_filled(
+                    Rect::from_center_size(center, vec2(EDGE_WIDTH, rect.height())),
+                    0.0,
+                    ui.visuals().text_color(),
+                );
+            }
+        }
     }
-}
-
-fn clips(rect: egui::Rect, progress: f32) -> (egui::Rect, egui::Rect) {
-    let mut left = rect;
-    let mut right = rect;
-    left.max.x = egui::lerp(rect.x_range(), 1.0 - progress);
-    right.min.x = left.max.x;
-    (left, right)
-}
-
-fn paint(ui: &mut egui::Ui, content: &Content, clip: egui::Rect) {
-    ui.shrink_clip_rect(clip);
-    ui.add(egui::Label::new(egui::RichText::new(&content.directory).size(26.0)).truncate());
-    ui.add(egui::Label::new(egui::RichText::new(&content.name).size(36.0)).wrap());
-    ui.add(egui::Label::new(egui::RichText::new(&content.size).size(26.0)).truncate());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn content(name: &str, size: &str) -> Content {
         Content {
             name: name.into(),
@@ -85,42 +129,43 @@ mod tests {
     }
 
     #[test]
-    fn first_frame_is_static_then_entries_and_metadata_wipe() {
-        let mut header = Header::default();
-        assert_eq!(header.update(content("a", ""), 0.0), 1.0);
-        assert_eq!(header.update(content("b", ""), 1.0), 0.0);
-        assert_eq!(header.update(content("b", ""), 1.1), 0.5);
-        assert_eq!(header.update(content("b", ""), 1.2), 1.0);
-        assert!(header.previous.is_none());
-        assert_eq!(header.update(content("b", "1 MB"), 2.0), 0.0);
-        assert_eq!(header.update(content("b", "2 MB"), 3.0), 0.0);
-        assert_eq!(header.update(Content::default(), 4.0), 0.0);
-        assert_eq!(header.update(content("a", ""), 5.0), 0.0);
+    fn independent_edges_replace_even_with_empty_content() {
+        let mut stream = WipeStream::default();
+        stream.update(content("a", ""), 0.0);
+        assert_eq!(stream.strips(0.0, 100.0).next().unwrap().1, 0.0..100.0);
+        stream.update(content("b", ""), 1.0);
+        stream.update(Content::default(), 1.05);
+        stream.update(Content::default(), 1.08);
+        let strips: Vec<_> = stream
+            .strips(1.1, 100.0)
+            .map(|(c, r)| (c.name.as_str(), r))
+            .collect();
+        assert_eq!(
+            strips,
+            [("", 75.0..100.0), ("b", 50.0..75.0), ("a", 0.0..50.0)]
+        );
+        stream.update(Content::default(), 1.2);
+        assert_eq!(stream.entries.len(), 2);
+        stream.update(Content::default(), 1.25);
+        assert_eq!(stream.entries.len(), 1);
+        assert!(stream.entries[0].1 == Content::default());
     }
 
     #[test]
-    fn interruption_retargets_without_rewinding() {
-        let mut header = Header::default();
-        header.update(Content::default(), 0.0);
-        header.update(content("a", ""), 1.0);
-        assert_eq!(header.update(content("b", ""), 1.1), 0.5);
-        assert_eq!(header.update(content("b", "3 MB"), 1.15), 0.75);
-        assert_eq!(header.update(content("b", "3 MB"), 1.2), 1.0);
-        assert!(header.previous.is_none());
-        assert!(header.current == Some(content("b", "3 MB")));
-    }
-
-    #[test]
-    fn clips_share_one_boundary_even_when_resized() {
-        for width in [0.0, 1.5, 3840.0] {
-            let rect = egui::Rect::from_min_size(egui::pos2(12.0, 5.0), egui::vec2(width, 200.0));
-            for t in [0.0, 0.5, 1.0] {
-                let (left, right) = clips(rect, t);
-                assert_eq!(left.left(), rect.left());
-                assert_eq!(right.right(), rect.right());
-                assert_eq!(left.right(), right.left());
-                assert_eq!(right.width(), width * t);
-            }
+    fn same_entry_metadata_has_its_own_wipes_and_resizes_proportionally() {
+        let mut stream = WipeStream::default();
+        for (now, size) in [(0.0, ""), (1.0, "1 MB"), (1.05, "2 MB"), (1.06, "2 MB")] {
+            stream.update(content("a", size), now);
+        }
+        for width in [0.0, 320.0, 3840.0] {
+            let strips: Vec<_> = stream
+                .strips(1.1, width)
+                .map(|(c, r)| (c.size.as_str(), r.start))
+                .collect();
+            assert_eq!(
+                strips,
+                [("2 MB", width * 0.75), ("1 MB", width * 0.5), ("", 0.0)]
+            );
         }
     }
 }
