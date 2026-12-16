@@ -7,6 +7,10 @@
 ui_scale = 1.0
 listen = '0.0.0.0:8765'
 
+[browser]
+# Keep this many full rows above and below the selection when possible.
+scrolloff = 1
+
 [window]
 # Application window; these settings apply to both playback backends.
 mode = 'fullscreen' # 'fullscreen', 'windowed', or 'maximized'

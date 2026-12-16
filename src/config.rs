@@ -27,6 +27,7 @@ pub struct Config {
     pub root: Option<PathBuf>,
     pub ui_scale: f32,
     pub listen: SocketAddr,
+    pub browser: BrowserConfig,
     pub player: PlayerConfig,
     pub window: WindowConfig,
     pub yt_dlp: ExtractorConfig,
@@ -39,6 +40,7 @@ impl Default for Config {
             root: None,
             ui_scale: 1.0,
             listen: "0.0.0.0:8765".parse().unwrap(),
+            browser: BrowserConfig::default(),
             player: PlayerConfig::default(),
             window: WindowConfig::default(),
             yt_dlp: ExtractorConfig::default(),
@@ -47,6 +49,17 @@ impl Default for Config {
         }
     }
 }
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrowserConfig {
+    pub scrolloff: usize,
+}
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self { scrolloff: 1 }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlayerConfig {
@@ -859,9 +872,37 @@ mod tests {
         assert_eq!(config.matches("'--config-locations'").count(), 2);
     }
     #[test]
+    fn browser_margin_accepts_nonnegative_integers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        for (text, expected) in [
+            ("", 1),
+            ("[browser]", 1),
+            ("[browser]\nscrolloff = 0", 0),
+            ("[browser]\nscrolloff = 10000", 10000),
+        ] {
+            assert_eq!(
+                read(dir.path(), text, &[])
+                    .unwrap()
+                    .config
+                    .browser
+                    .scrolloff,
+                expected
+            );
+        }
+        for field in [
+            "scrolloff = -1",
+            "scrolloff = 1.5",
+            "scrolloff = '1'",
+            "scroll_off = 1",
+        ] {
+            assert!(read(dir.path(), &format!("[browser]\n{field}"), &[]).is_err());
+        }
+    }
+
+    #[test]
     fn preference_save_preserves_original_paths_and_advanced_values() {
         let dir = tempfile::tempdir().unwrap();
-        let original = "# keep an annotated backup\nroot = 'videos'\n[window]\nsize = [900, 600]\n[yt_dlp]\nexecutable = './custom-extractor'\nargs = ['--extractor-args', 'site:flag=yes']";
+        let original = "# keep an annotated backup\nroot = 'videos'\n[browser]\nscrolloff = 4\n[window]\nsize = [900, 600]\n[yt_dlp]\nexecutable = './custom-extractor'\nargs = ['--extractor-args', 'site:flag=yes']";
         let settings = read(
             dir.path(),
             original,
@@ -881,6 +922,7 @@ mod tests {
             .unwrap();
         let saved: Config =
             toml::from_str(&fs::read_to_string(&settings.config_path).unwrap()).unwrap();
+        assert_eq!(saved.browser.scrolloff, 4);
         assert_eq!(saved.root, Some("videos".into()));
         assert_eq!(saved.yt_dlp.executable, Some("./custom-extractor".into()));
         assert_eq!(saved.yt_dlp.args, ["--extractor-args", "site:flag=yes"]);

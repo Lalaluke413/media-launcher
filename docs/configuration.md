@@ -27,6 +27,9 @@ root = '/home/you/Videos'
 ui_scale = 1.5
 listen = '0.0.0.0:8765'
 
+[browser]
+scrolloff = 1
+
 [window]
 mode = 'fullscreen'
 size = [1280, 720]
@@ -44,6 +47,13 @@ plugin_dirs = ['/home/you/my-yt-dlp-plugins']
 cookies_from_browser = 'firefox'
 args = ['--extractor-args', 'youtube:player_client=default']
 ```
+
+`browser.scrolloff` is a nonnegative integer that defaults to `1`. Keyboard and
+controller navigation keep this many full entries visible above and below the
+selection where possible. Set it to `0` to scroll only when the selection would
+be clipped. Large values keep the cursor near the center. Scrolling stops at
+the first and last entries. The mouse wheel can browse independently until
+you navigate the selection again.
 
 All fields are optional. Defaults are: no local library, UI scale `1.0`, listen
 address `0.0.0.0:8765`, a fullscreen application window, embedded libmpv, and no

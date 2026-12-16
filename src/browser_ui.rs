@@ -53,6 +53,7 @@ pub fn show(
     browser: &mut Browser,
     view: &mut BrowserView,
     ensure_visible: bool,
+    scrolloff: usize,
 ) -> Option<usize> {
     let font = egui::FontId::proportional(30.0);
     let mut changed = false;
@@ -96,14 +97,18 @@ pub fn show(
         let rect = local.translate(offset);
         let clip = rect.intersect(viewport);
         if current {
-            if ensure_visible && !column.entries.is_empty() {
-                let top = column.view.selected as f32 * ROW_HEIGHT;
-                if top < column.view.scroll {
-                    column.view.scroll = top;
-                }
-                if top + ROW_HEIGHT > column.view.scroll + viewport.height() {
-                    column.view.scroll = top + ROW_HEIGHT - viewport.height();
-                }
+            let resized = view
+                .layout
+                .last()
+                .is_none_or(|l| l.rect.height() != viewport.height());
+            if ensure_visible || resized {
+                column.view.scroll = scroll_target(
+                    column.view.scroll,
+                    column.view.selected,
+                    column.entries.len(),
+                    viewport.height(),
+                    scrolloff,
+                );
             }
             if ui.rect_contains_pointer(clip) {
                 column.view.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
@@ -143,6 +148,26 @@ pub fn show(
     }
     view.surface.paint(ui, viewport, camera, now);
     clicked
+}
+
+// Keep the selected row and its full neighbors inside the viewport.
+// When the requested margin cannot fit, center the cursor where possible.
+fn scroll_target(
+    previous: f32,
+    selected: usize,
+    count: usize,
+    height: f32,
+    scrolloff: usize,
+) -> f32 {
+    let height = height.max(0.0);
+    let spare = (height - ROW_HEIGHT).max(0.0);
+    let margin = (scrolloff as f32 * ROW_HEIGHT).min(spare * 0.5);
+    let top = selected as f32 * ROW_HEIGHT;
+    let max_scroll = (count as f32 * ROW_HEIGHT - height).max(0.0);
+    previous
+        .max(top - (spare - margin))
+        .min(top - margin)
+        .clamp(0.0, max_scroll)
 }
 
 fn visible_rows(column: &Column, rect: egui::Rect) -> std::ops::Range<usize> {
@@ -202,6 +227,35 @@ fn render(
 mod tests {
     use super::*;
     #[test]
+    fn scroll_margin_uses_full_rows_and_minimal_motion() {
+        let h = ROW_HEIGHT;
+        let target = |prev, row, margin| scroll_target(prev, row, 12, 5.0 * h, margin);
+        assert_eq!(target(0.0, 3, 1), 0.0);
+        assert_eq!(target(0.0, 4, 1), h);
+        assert_eq!(target(0.0, 4, 0), 0.0);
+        assert_eq!(target(h, 1, 1), 0.0);
+        assert_eq!(target(h, 2, 1), h);
+        assert_eq!(target(0.0, 4, 2), 2.0 * h);
+        assert_eq!(target(0.0, 11, 2), 7.0 * h);
+        assert_eq!(target(4.0 * h, 0, 2), 0.0);
+        assert_eq!(scroll_target(0.0, 4, 12, 5.5 * h, 1), 0.5 * h);
+        assert_eq!(scroll_target(0.5 * h, 1, 12, 5.5 * h, 1), 0.0);
+        assert_eq!(scroll_target(0.0, 4, 12, 4.0 * h, usize::MAX), 2.5 * h);
+        assert_eq!(scroll_target(2.5 * h, 4, 12, 4.0 * h, usize::MAX), 2.5 * h);
+    }
+
+    #[test]
+    fn scroll_target_handles_resizes_and_short_content() {
+        let h = ROW_HEIGHT;
+        for count in [0, 1, 3] {
+            assert_eq!(scroll_target(100.0, 0, count, 4.0 * h, 1), 0.0);
+        }
+        assert_eq!(scroll_target(0.0, 5, 10, h * 0.5, 1), 5.0 * h);
+        assert_eq!(scroll_target(0.0, 5, 10, h, 1), 5.0 * h);
+        assert_eq!(scroll_target(5.0 * h, 5, 10, 8.0 * h, 1), 2.0 * h);
+        assert_eq!(scroll_target(0.0, 0, 0, 0.0, usize::MAX), 0.0);
+    }
+    #[test]
     fn only_live_rows_receive_clicks_while_previous_rows_are_visible() {
         let temp = tempfile::tempdir().unwrap();
         let child = temp.path().canonicalize().unwrap().join("child");
@@ -235,7 +289,7 @@ mod tests {
             let mut result = None;
             let _ = context.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    result = show(ui, browser, &mut view, true);
+                    result = show(ui, browser, &mut view, true, 1);
                 });
             });
             result
@@ -271,7 +325,7 @@ mod tests {
             };
             let _ = context.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    assert_eq!(show(ui, browser, view, true), None);
+                    assert_eq!(show(ui, browser, view, true, 1), None);
                 });
             });
         };
@@ -324,7 +378,7 @@ mod tests {
         let mut render = |browser: &mut Browser| {
             let _ = context.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    show(ui, browser, &mut view, true);
+                    show(ui, browser, &mut view, true, 1);
                 });
             });
         };

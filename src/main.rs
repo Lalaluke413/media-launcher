@@ -691,6 +691,7 @@ impl eframe::App for App {
                     &mut self.browser,
                     &mut self.browser_view,
                     self.ensure_visible,
+                    self.settings.config.browser.scrolloff,
                 );
                 self.ensure_visible = false;
                 if let Some(index) = clicked {
