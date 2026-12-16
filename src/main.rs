@@ -1,5 +1,6 @@
 mod browser;
 mod browser_ui;
+mod header;
 mod input;
 mod menu;
 mod phone;
@@ -112,7 +113,8 @@ struct App {
     input: Input,
     pads: Gamepads,
     ensure_visible: bool,
-    camera: browser_ui::Camera,
+    browser_view: browser_ui::BrowserView,
+    header: header::Header,
     web: web::Server,
     phone: phone::PhoneLink,
     panel: Option<menu::Panel>,
@@ -150,7 +152,8 @@ impl App {
             input: Input::new(Instant::now()),
             pads: Gamepads::new(cc.egui_ctx.clone()),
             ensure_visible: true,
-            camera: browser_ui::Camera::default(),
+            browser_view: browser_ui::BrowserView::default(),
+            header: header::Header::default(),
             web: web::Server::new(settings.config.listen, cc.egui_ctx.clone()),
             settings,
             panel: None,
@@ -246,7 +249,9 @@ impl App {
             | Action::Volume(_)
             | Action::Mute => {}
             Action::Back | Action::Left => {
-                self.browser.back();
+                if let Some(column) = self.browser.back() {
+                    self.browser_view.leave(column, ctx.input(|i| i.time));
+                }
                 self.ensure_visible = true;
             }
             Action::Refresh => {
@@ -272,7 +277,9 @@ impl App {
                     return;
                 };
                 if entry.directory {
-                    self.browser.navigate(entry.path);
+                    self.browser.navigate(entry.path.clone());
+                    self.browser_view.enter(entry.path, ctx.input(|i| i.time));
+                    ctx.request_repaint();
                     self.ensure_visible = true;
                 } else if action == Action::Confirm {
                     let result = self
@@ -640,12 +647,14 @@ impl eframe::App for App {
                     ui,
                     HEADER_HEIGHT - 24.0,
                     |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(relative_directory).size(26.0))
-                                .truncate(),
-                        );
-                        ui.add(egui::Label::new(egui::RichText::new(name).size(36.0)).wrap());
-                        ui.add(egui::Label::new(egui::RichText::new(size).size(26.0)).truncate());
+                        self.header.show(
+                            ui,
+                            header::Content {
+                                directory: relative_directory,
+                                name,
+                                size,
+                            },
+                        )
                     },
                     |ui| {
                         self.phone.show_header(ui, HEADER_QR_SIZE);
@@ -659,8 +668,12 @@ impl eframe::App for App {
             if let Some(error) = &self.browser.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
-            let clicked =
-                browser_ui::show(ui, &mut self.browser, &mut self.camera, self.ensure_visible);
+            let clicked = browser_ui::show(
+                ui,
+                &mut self.browser,
+                &mut self.browser_view,
+                self.ensure_visible,
+            );
             self.ensure_visible = false;
             if let Some(index) = clicked {
                 self.browser.select(index);
